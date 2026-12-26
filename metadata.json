@@ -1,0 +1,6 @@
+{
+  "name": "Aniverse Arena Python Bot Studio",
+  "description": "Single-file Python 3.11+ Telegram bot upgrade for Aniverse Arena with source viewer, command explorer, interactive simulator, and setup guide.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
