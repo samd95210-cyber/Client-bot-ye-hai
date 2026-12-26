@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Aniverse Arena — Production Single-File Async Telegram Bot (SQLite 3 Edition).
+"""Aniverse Arena — Single-File Async Telegram Bot (Python 3.11+ · SQLite 3).
 
-Built with Python 3.11+, ``python-telegram-bot`` v21+, and stdlib ``sqlite3``
-using WAL journaling, foreign keys, and ACID ``BEGIN IMMEDIATE`` transactions.
+Built with ``python-telegram-bot`` v21+ and local stdlib ``sqlite3`` using
+WAL journaling, foreign keys, and ACID ``BEGIN IMMEDIATE`` transactions.
 
-Core highlights:
-  • Original Prism/Obelisk visual identity in crisp English
-  • Universal "‹ Back" & "✕ Cancel" navigation across sub-menus and flows
-  • 7 store categories: Titles, Frames, Auras, Artifacts, Passes, Boosters & Crates
-  • Stackable card collection (/cards, /mycards, /cardinfo <ID>) with rarity filters
-  • Interactive 4-step Auction Upload Wizard with photo preview & channel posting
-  • Live escrow bidding with automatic outbid refunds, auto-close & winner awards
-  • AUCTION_CHAT_ID broadcasting & per-user opt-in notifications (/notify)
-  • Owner-only /admin panel with granular permissions (auction, gift, notify, stats)
-  • Daily quests & milestones (/quests), games, PvP duels, guilds & owner toolkit
-  • CHECK (balance >= 0), immutable ledger (/history), rate limits & hot backups
+Highlights:
+  • Original clean English UI with distinct Prism/Obelisk dividers & icons
+  • Persistent inline keyboard menus with universal "‹ Back" & "✕ Cancel"
+  • 6 store sections: Titles, Avatar Frames, Auras, Artifacts, Passes & Crates
+  • Stackable card collection (/cards, /mycards, /cardinfo <ID>) w/ artwork
+  • 4-step Auction Upload Wizard with preview, AUCTION_CHAT_ID auto-post & live bids
+  • Atomic escrow bidding, outbid refunds, winner card award & opt-in alerts (/notify)
+  • 4-page Leaderboard: Rich, Guilds, Level, and Top 3 By Title
+  • Owner-only /admin panel with granular perms (auction, gift, notify, stats)
+  • Guilds, daily check-in streaks, transfers, games, /stats & hot /backup
 """
 
 from __future__ import annotations
@@ -68,14 +67,15 @@ load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
 ANON_GROUP_ID = "1087968824"
 
-# Original Prism / Obelisk dividers (mobile-friendly width)
+# Original Prism / Obelisk visual dividers (clean width for mobile Telegram)
 TOP_BAR = "◈ ──────────────────── ◈"
 MID_BAR = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
-BOX_END = "╰──────────────────────╯"
 
 ADMIN_PERMS: tuple[str, ...] = ("auction", "gift", "notify", "stats")
 RARITY_ORDER: tuple[str, ...] = ("Common", "Rare", "Epic", "Legendary", "Mythic")
 AUCTION_RARITIES: tuple[str, ...] = ("Rare", "Epic", "Legendary", "Mythic")
+FEATURED_TITLE_IDS: tuple[str, ...] = ("T10", "T09", "T01")
+
 RARITY_BADGE: dict[str, str] = {
     "Common": "⚪ Common",
     "Rare": "🔵 Rare",
@@ -150,7 +150,7 @@ def configure_logging(level_name: str = "INFO") -> logging.Logger:
 
 
 # ============================================================================
-# 2. GAME CONFIG, EXPANDED STORE, CARDS, QUIZZES & QUESTS
+# 2. GAME CONFIG, STORE CATALOG, CARDS & QUIZ BANK
 # ============================================================================
 
 CONFIG: dict[str, Any] = {
@@ -187,19 +187,18 @@ CONFIG: dict[str, Any] = {
     "AUCTION_MIN_START_BID": 500,
     "AUCTION_MIN_INCREMENT_PCT": 0.05,
     "AUCTION_MIN_INCREMENT_ABS": 500,
-    "AUTO_DELETE_SEC": 45,
     "MSG_COOLDOWN_SEC": 5.0,
-    "XP": {"MSG": 10, "CHECKIN": 50, "GAME_PLAY": 20, "GAME_WIN": 40, "QUEST_BONUS": 100},
+    "XP": {"MSG": 10, "CHECKIN": 50, "GAME_PLAY": 20, "GAME_WIN": 40},
 }
 
 DEFAULT_CARDS: tuple[dict[str, str], ...] = (
-    {"card_id": "C01", "name": "Rookie Blade", "anime": "Arena Origins", "rarity": "Common", "desc": "Balanced starter blade forged for first duels."},
+    {"card_id": "C01", "name": "Rookie Blade", "anime": "Arena Origins", "rarity": "Common", "desc": "Balanced starter blade forged for first battles."},
     {"card_id": "C02", "name": "Lantern Scout", "anime": "Night Ward", "rarity": "Common", "desc": "Marks hidden paths across moonlit rooftops."},
     {"card_id": "C03", "name": "Drift Striker", "anime": "Pulse Circuit", "rarity": "Common", "desc": "Fast reflexes with zero hesitation."},
-    {"card_id": "C04", "name": "Iron Vanguard", "anime": "Bastion Arc", "rarity": "Common", "desc": "Unbreakable shieldBearer of the outer gate."},
+    {"card_id": "C04", "name": "Iron Vanguard", "anime": "Bastion Arc", "rarity": "Common", "desc": "Steadfast shield bearer of the outer gate."},
     {"card_id": "R01", "name": "Tidal Ronin", "anime": "Mist Chronicles", "rarity": "Rare", "desc": "Cuts through stormwaves with calm precision."},
     {"card_id": "R02", "name": "Ember Alchemist", "anime": "Ash & Seal", "rarity": "Rare", "desc": "Turns battle dust into blazing sigils."},
-    {"card_id": "R03", "name": "Gale Archer", "anime": "Skyline Order", "rarity": "Rare", "desc": "Arrows that ride high-altitude currents."},
+    {"card_id": "R03", "name": "Gale Archer", "anime": "Skyline Order", "rarity": "Rare", "desc": "Arrows riding high-altitude currents."},
     {"card_id": "R04", "name": "Cipher Fox", "anime": "Neon District", "rarity": "Rare", "desc": "Phantom trickster of the digital market."},
     {"card_id": "E01", "name": "Crimson Ronin", "anime": "Blade Saga", "rarity": "Epic", "desc": "Scarlet steel tempered under an eclipse."},
     {"card_id": "E02", "name": "Void Conductor", "anime": "Astral Line", "rarity": "Epic", "desc": "Bends gravity along twin steel rails."},
@@ -217,38 +216,38 @@ QUIZ_BANK: dict[str, tuple[dict[str, Any], ...]] = {
     "easy": (
         {"q": "Which ramen shop is Naruto's all-time favorite in Konoha?", "o": ("Ichiraku Ramen", "Ninja Noodle", "Leaf Bowl", "Sage Broth"), "a": 0},
         {"q": "What is the name of the Straw Hat Pirates' second ship?", "o": ("Going Merry", "Thousand Sunny", "Oro Jackson", "Polar Tang"), "a": 1},
-        {"q": "In Dragon Ball, how many Dragon Balls are needed to summon Shenron?", "o": ("5", "6", "7", "9"), "a": 2},
+        {"q": "In Dragon Ball, how many Dragon Balls summon Shenron?", "o": ("5", "6", "7", "9"), "a": 2},
         {"q": "Which breathing style does Tanjiro first train in?", "o": ("Flame", "Water", "Thunder", "Wind"), "a": 1},
         {"q": "Who writes the fake rules inside the Death Note notebook?", "o": ("L", "Light", "Ryuk", "Misa"), "a": 1},
         {"q": "What is the elite scouting branch in Attack on Titan?", "o": ("Garrison", "Survey Corps", "Military Police", "Watchers"), "a": 1},
-        {"q": "What quirk power did All Might pass down to Izuku Midoriya?", "o": ("All For One", "Half-Cold", "One For All", "Explosion"), "a": 2},
-        {"q": "Which sword-wielding friend joins Luffy as his first crew member?", "o": ("Sanji", "Zoro", "Usopp", "Brook"), "a": 1},
+        {"q": "What quirk did All Might pass down to Izuku Midoriya?", "o": ("All For One", "Half-Cold", "One For All", "Explosion"), "a": 2},
+        {"q": "Which swordsman joins Luffy as his first crew member?", "o": ("Sanji", "Zoro", "Usopp", "Brook"), "a": 1},
         {"q": "What city is home to Saitama in One-Punch Man?", "o": ("Z-City", "X-City", "K-City", "A-City"), "a": 0},
-        {"q": "In Hunter x Hunter, what animal-like exam tests Nen aptitude using a leaf?", "o": ("Fire", "Water Divination", "Wind Bell", "Stone Test"), "a": 1},
+        {"q": "Which water test reveals Nen aptitude in Hunter x Hunter?", "o": ("Fire", "Water Divination", "Wind Bell", "Stone Test"), "a": 1},
     ),
     "medium": (
         {"q": "What is Ryomen Sukuna's Domain Expansion called?", "o": ("Unlimited Void", "Malevolent Shrine", "Horizon of Captivation", "Shadow Garden"), "a": 1},
         {"q": "In Bleach, what is the name of Ichigo's Bankai?", "o": ("Senbonzakura", "Tensa Zangetsu", "Ryujin Jakka", "Hyorinmaru"), "a": 1},
-        {"q": "Which guild rank in Fairy Tail can accept S-Class quests?", "o": ("Bronze", "B-Class", "S-Class", "Iron"), "a": 2},
-        {"q": "What material is used to forge Nichirin blades in Demon Slayer?", "o": ("Scarlet Crimson Iron Sand", "Lunar Silver", "Obsidian Alloy", "Star Ore"), "a": 0},
-        {"q": "Who serves as Edward Elric's younger brother in Fullmetal Alchemist?", "o": ("Roy Mustang", "Alphonse Elric", "Winry Rockbell", "Scar"), "a": 1},
+        {"q": "Which guild rank in Fairy Tail accepts S-Class missions?", "o": ("Bronze", "B-Class", "S-Class", "Iron"), "a": 2},
+        {"q": "What ore is used to forge Nichirin blades in Demon Slayer?", "o": ("Scarlet Crimson Iron Sand", "Lunar Silver", "Obsidian Alloy", "Star Ore"), "a": 0},
+        {"q": "Who is Edward Elric's younger brother in Fullmetal Alchemist?", "o": ("Roy Mustang", "Alphonse Elric", "Winry Rockbell", "Scar"), "a": 1},
         {"q": "Which captain leads Squad 11 of the Gotei 13?", "o": ("Byakuya Kuchiki", "Kenpachi Zaraki", "Toshiro Hitsugaya", "Shunsui Kyoraku"), "a": 1},
-        {"q": "In Solo Leveling, what is the title of Jinwoo's ultimate class?", "o": ("Blood Knight", "Shadow Monarch", "Void Mage", "Storm Lord"), "a": 1},
+        {"q": "What is the title of Jinwoo's ultimate class in Solo Leveling?", "o": ("Blood Knight", "Shadow Monarch", "Void Mage", "Storm Lord"), "a": 1},
         {"q": "Which Devil Fruit does Trafalgar Law possess?", "o": ("Gura Gura", "Ope Ope", "Mera Mera", "Hana Hana"), "a": 1},
-        {"q": "In Haikyu!!, what nickname does Hinata and Kageyama's quick attack earn?", "o": ("Minus Tempo", "Sky Drop", "Ghost Spike", "Zero Step"), "a": 0},
+        {"q": "What nickname do Hinata and Kageyama's quick attack earn?", "o": ("Minus Tempo", "Sky Drop", "Ghost Spike", "Zero Step"), "a": 0},
         {"q": "What is the name of Killua's family estate mountain?", "o": ("Kukuroo Mountain", "Whale Peak", "Zaban Cliff", "Yorknew Ridge"), "a": 0},
     ),
     "hard": (
         {"q": "What is the exact name of Trafalgar Law's yellow submarine?", "o": ("Oro Jackson", "Polar Tang", "Red Force", "Moby Dick"), "a": 1},
-        {"q": "In JoJo's Bizarre Adventure Part 5, what stand arrow upgrade awakens?", "o": ("Act 4", "Over Heaven", "Requiem", "Prime"), "a": 2},
+        {"q": "In JoJo Part 5, what stand arrow upgrade awakens?", "o": ("Act 4", "Over Heaven", "Requiem", "Prime"), "a": 2},
         {"q": "Who originally forged the Enma katana carried by Zoro?", "o": ("Shimotsuki Kozaburo", "Tenguyama Hitetsu", "Kurozumi Orochi", "Kawamatsu"), "a": 0},
-        {"q": "In Steins;Gate, what is the Divergence value of the Steins Gate worldline?", "o": ("0.571024%", "1.048596%", "1.130426%", "0.337187%"), "a": 1},
-        {"q": "What is the name of the secret organization led by Chrollo Lucilfer?", "o": ("Akatsuki", "Phantom Troupe", "Espada", "Homunculi"), "a": 1},
-        {"q": "In Code Geass, what is Lelouch's tactical alias behind the mask?", "o": ("Null", "Zero", "Vector", "Rook"), "a": 1},
+        {"q": "What is the Divergence value of the Steins Gate worldline?", "o": ("0.571024%", "1.048596%", "1.130426%", "0.337187%"), "a": 1},
+        {"q": "Which organization is led by Chrollo Lucilfer?", "o": ("Akatsuki", "Phantom Troupe", "Espada", "Homunculi"), "a": 1},
+        {"q": "In Code Geass, what is Lelouch's masked alias?", "o": ("Null", "Zero", "Vector", "Rook"), "a": 1},
         {"q": "Which alchemy law forbids creating something from nothing?", "o": ("Equivalent Exchange", "Inverse Alchemy", "Soul Resonance", "Gate Binding"), "a": 0},
-        {"q": "In Mob Psycho 100, what percentage triggers Shigeo's ???% state?", "o": ("100% calm", "Beyond 100% unconscious", "50% rage", "0% drain"), "a": 1},
-        {"q": "Who created the Evangelion Magi supercomputer system?", "o": ("Gendo Ikari", "Naoko Akagi", "Ryoji Kaji", "Kozo Fuyutsuki"), "a": 1},
-        {"q": "In Vinland Saga, what is Thorfinn's father Thors famously known as?", "o": ("Troll of Jom", "Blade of Iceland", "Iron Wolf", "Red Oar"), "a": 0},
+        {"q": "In Mob Psycho 100, what triggers Shigeo's ???% state?", "o": ("100% calm", "Beyond 100% unconscious", "50% rage", "0% drain"), "a": 1},
+        {"q": "Who built the Evangelion Magi supercomputer system?", "o": ("Gendo Ikari", "Naoko Akagi", "Ryoji Kaji", "Kozo Fuyutsuki"), "a": 1},
+        {"q": "What is Thorfinn's father Thors famously known as?", "o": ("Troll of Jom", "Blade of Iceland", "Iron Wolf", "Red Oar"), "a": 0},
     ),
 }
 
@@ -259,27 +258,27 @@ GUILD_TITLES: tuple[dict[str, Any], ...] = (
     {"id": "GT4", "name": "Celestial", "emoji": "🌟", "price": 5_000_000},
 )
 
+# 6 Store Categories (Titles, Avatar Frames, Auras, Artifacts, Passes, Mystery Crates)
 STORE_CATEGORIES: dict[str, dict[str, str]] = {
     "titles": {"icon": "👑", "title": "Titles", "subtitle": "Prestige badges shown on your profile card (auto-equipped)."},
-    "frames": {"icon": "🖼️", "title": "Avatar Frames", "subtitle": "Decorative borders rendered around your rank header."},
+    "frames": {"icon": "🖼️", "title": "Avatar Frames", "subtitle": "Decorative borders rendered around your profile name."},
     "auras": {"icon": "🌀", "title": "Auras", "subtitle": "Ambient energy tags displayed under your arena title."},
     "artifacts": {"icon": "⚡", "title": "Artifacts", "subtitle": "Rare collector relics preserved in your vault."},
     "passes": {"icon": "🎟️", "title": "Passes", "subtitle": "Prestige arena memberships and collector credentials."},
-    "boosters": {"icon": "🧪", "title": "Boosters", "subtitle": "Active perks — double XP, win bonuses, and streak shields."},
-    "crates": {"icon": "🎁", "title": "Mystery Crates", "subtitle": "Buy and open crates right here for coins, perks & cards."},
+    "crates": {"icon": "🎁", "title": "Mystery Crates", "subtitle": "Buy and open crates right here for coins & exclusive cards."},
 }
 
 STORE_ITEMS: dict[str, tuple[dict[str, Any], ...]] = {
     "titles": (
-        {"id": "T01", "name": "Pirate King", "emoji": "🏴‍☠️", "tier": "Elite", "price": 1_000_000, "desc": "Ruler of uncharted seas and fearless duelists."},
+        {"id": "T01", "name": "Pirate King", "emoji": "🏴‍☠️", "tier": "Elite", "price": 1_000_000, "desc": "Ruler of uncharted seas and fearless attackers."},
         {"id": "T02", "name": "Dragon Lord", "emoji": "🐉", "tier": "Elite", "price": 1_500_000, "desc": "Commands ancient skies and endless flame."},
         {"id": "T03", "name": "Blade Hashira", "emoji": "⚔️", "tier": "Rare", "price": 2_500_000, "desc": "Master of swift strikes and flawless discipline."},
         {"id": "T04", "name": "Soul Reaper", "emoji": "🗡️", "tier": "Rare", "price": 4_000_000, "desc": "Balances spirit and steel with zero tremor."},
-        {"id": "T05", "name": "Ascended Saiyan", "emoji": "🔥", "tier": "Epic", "price": 6_500_000, "desc": "Breaks every ceiling when the stakes spike."},
+        {"id": "T05", "name": "Ascended Saiyan", "emoji": "🔥", "tier": "Epic", "price": 6_500_000, "desc": "Breaks every ceiling when stakes spike."},
         {"id": "T06", "name": "Storm Sovereign", "emoji": "🌩️", "tier": "Epic", "price": 10_000_000, "desc": "Turns every clash into an electric spectacle."},
         {"id": "T07", "name": "Grand Hokage", "emoji": "🧥", "tier": "Legend", "price": 16_000_000, "desc": "Trusted emblem of leadership across the arena."},
         {"id": "T08", "name": "Astral Deity", "emoji": "✨", "tier": "Legend", "price": 25_000_000, "desc": "Shines above mortal ladders and vault records."},
-        {"id": "T09", "name": "Shadow Monarch", "emoji": "🌑", "tier": "Mythic", "price": 35_000_000, "desc": "Arises undefeated from every high-stakes duel."},
+        {"id": "T09", "name": "Shadow Monarch", "emoji": "🌑", "tier": "Mythic", "price": 35_000_000, "desc": "Arises undefeated from every high-stakes clash."},
         {"id": "T10", "name": "King of Curses", "emoji": "👑", "tier": "Mythic", "price": 50_000_000, "desc": "The apex emblem of Aniverse Arena."},
     ),
     "frames": (
@@ -298,41 +297,28 @@ STORE_ITEMS: dict[str, tuple[dict[str, Any], ...]] = {
     ),
     "artifacts": (
         {"id": "A01", "name": "Chrono Compass", "emoji": "🧭", "tier": "Rare", "price": 50_000, "desc": "Points straight toward high-value auctions."},
-        {"id": "A02", "name": "Phoenix Feather", "emoji": "🪶", "tier": "Epic", "price": 180_000, "desc": "Warm ember relic treasured by duelists."},
+        {"id": "A02", "name": "Phoenix Feather", "emoji": "🪶", "tier": "Epic", "price": 180_000, "desc": "Warm ember relic treasured by veteran players."},
         {"id": "A03", "name": "Aegis Sigil", "emoji": "🛡️", "tier": "Epic", "price": 300_000, "desc": "Engraved crest of an ancient arena champion."},
         {"id": "A04", "name": "Infinity Dice", "emoji": "🎲", "tier": "Legend", "price": 850_000, "desc": "Collector die carved from polished meteor glass."},
         {"id": "A05", "name": "Prism Core", "emoji": "💎", "tier": "Mythic", "price": 2_500_000, "desc": "Flawless heart crystal powering the vault."},
     ),
     "passes": (
         {"id": "P01", "name": "Collector Pass", "emoji": "🎫", "tier": "Rare", "price": 100_000, "desc": "Marks you as a verified card vault collector."},
-        {"id": "P02", "name": "Duelist Seal", "emoji": "⚔️", "tier": "Epic", "price": 250_000, "desc": "Official arena license for veteran challengers."},
+        {"id": "P02", "name": "Arena Seal", "emoji": "⚔️", "tier": "Epic", "price": 250_000, "desc": "Official arena license for veteran challengers."},
         {"id": "P03", "name": "Auction VIP", "emoji": "🛎️", "tier": "Legend", "price": 750_000, "desc": "Front-row bidder badge in live auction halls."},
         {"id": "P04", "name": "Founder Key", "emoji": "🗝️", "tier": "Mythic", "price": 3_000_000, "desc": "Timeless golden pass reserved for legends."},
     ),
-    "boosters": (
-        {"id": "B01", "name": "2x XP Elixir (24h)", "emoji": "⚗️", "tier": "Perk", "price": 12_000, "desc": "Doubles all XP gains from games, quests & chat for 24 hours."},
-        {"id": "B02", "name": "Fortune Charm (3×)", "emoji": "🍀", "tier": "Perk", "price": 18_000, "desc": "Adds +10% bonus coins on your next 3 Dice, Quiz, or Mines wins."},
-        {"id": "B03", "name": "Streak Shield", "emoji": "🛡️", "tier": "Perk", "price": 10_000, "desc": "Automatically saves your /checkin streak if you miss a day."},
-        {"id": "B04", "name": "XP Tome (+500 XP)", "emoji": "📘", "tier": "Perk", "price": 20_000, "desc": "Instantly grants +500 XP straight to your arena level."},
-    ),
     "crates": (
         {"id": "K01", "name": "Bronze Crate", "emoji": "📦", "tier": "Crate", "price": 2_500, "desc": "Contains coins ($1k–$8k) or a Common/Rare card."},
-        {"id": "K02", "name": "Prism Crate", "emoji": "🧰", "tier": "Crate", "price": 15_000, "desc": "Contains coins ($8k–$45k), a perk, or a Rare/Epic card."},
+        {"id": "K02", "name": "Prism Crate", "emoji": "🧰", "tier": "Crate", "price": 15_000, "desc": "Contains coins ($8k–$45k) or a Rare/Epic card."},
         {"id": "K03", "name": "Mythic Crate", "emoji": "🎁", "tier": "Crate", "price": 75_000, "desc": "High odds of Epic/Legendary/Mythic cards or $35k–$180k."},
     ),
 }
 
-QUEST_DEFS: tuple[dict[str, Any], ...] = (
-    {"key": "q_checkin", "title": "Daily Spark", "desc": "Claim your /checkin bonus", "target": 1, "coins": 1_000, "xp": 50},
-    {"key": "q_games", "title": "Arena Contender", "desc": "Play 3 games (Dice, Jackpot, Quiz, Mines)", "target": 3, "coins": 3_000, "xp": 120},
-    {"key": "q_wins", "title": "Victory Streak", "desc": "Win 2 arena matches", "target": 2, "coins": 4_500, "xp": 150},
-    {"key": "q_msgs", "title": "Tavern Regular", "desc": "Send 10 group messages", "target": 10, "coins": 2_000, "xp": 100},
-)
-
 LEDGER_ICONS: dict[str, str] = {
     "checkin": "🌅", "dice": "🎲", "jackpot": "🎰", "quiz": "🧠", "bid": "💣",
     "attack": "⚔️", "transfer_in": "📥", "transfer_out": "📤", "store": "🛒",
-    "crate": "🎁", "guild": "🛡️", "gift": "🎀", "auction": "🔨", "quest": "📜",
+    "crate": "🎁", "guild": "🛡️", "gift": "🎀", "auction": "🔨",
 }
 
 
@@ -419,9 +405,7 @@ def normalize_card_id(raw: str | None) -> str | None:
     if not raw:
         return None
     cid = raw.strip().upper().lstrip("#")
-    if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,11}", cid):
-        return cid
-    return None
+    return cid if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,11}", cid) else None
 
 
 def is_anonymous_group_actor(user: TgUser | None) -> bool:
@@ -531,9 +515,6 @@ CREATE TABLE IF NOT EXISTS users (
     equipped_frame      TEXT,
     equipped_aura       TEXT,
     notify_opt_in       INTEGER NOT NULL DEFAULT 1,
-    xp_boost_until      REAL NOT NULL DEFAULT 0,
-    luck_boost_charges  INTEGER NOT NULL DEFAULT 0 CHECK (luck_boost_charges >= 0),
-    streak_shields      INTEGER NOT NULL DEFAULT 0 CHECK (streak_shields >= 0),
     checkin_streak      INTEGER NOT NULL DEFAULT 0,
     last_checkin_date   TEXT,
     daily_date          TEXT NOT NULL DEFAULT '',
@@ -675,19 +656,6 @@ CREATE TABLE IF NOT EXISTS auction_bids (
     FOREIGN KEY (bidder_id) REFERENCES users(telegram_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS user_quests (
-    telegram_id     TEXT NOT NULL,
-    quest_date      TEXT NOT NULL,
-    quest_key       TEXT NOT NULL,
-    progress        INTEGER NOT NULL DEFAULT 0,
-    target          INTEGER NOT NULL,
-    claimed         INTEGER NOT NULL DEFAULT 0,
-    reward_coins    INTEGER NOT NULL,
-    reward_xp       INTEGER NOT NULL,
-    PRIMARY KEY (telegram_id, quest_date, quest_key),
-    FOREIGN KEY (telegram_id) REFERENCES users(telegram_id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS trades (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     sender_id       TEXT NOT NULL,
@@ -745,9 +713,7 @@ class SQLiteDatabase:
             (self.default_auction_chat_id or "",),
         )
         conn.execute("INSERT OR IGNORE INTO global_state (key, int_value, text_value) VALUES ('notify_enabled', 1, '')")
-        # Remove any stale anonymous group records
         conn.execute("DELETE FROM users WHERE telegram_id = ?", (ANON_GROUP_ID,))
-        # Seed default card catalog (idempotent)
         ts = self._ts()
         for c in DEFAULT_CARDS:
             conn.execute(
@@ -803,46 +769,6 @@ class SQLiteDatabase:
         if delta > 0:
             conn.execute("UPDATE global_state SET int_value = int_value + ? WHERE key = 'vault'", (int(delta),))
 
-    def _ensure_quests(self, conn: sqlite3.Connection, tid: str, today: str) -> None:
-        for q in QUEST_DEFS:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO user_quests (telegram_id, quest_date, quest_key, progress, target, claimed, reward_coins, reward_xp)
-                VALUES (?, ?, ?, 0, ?, 0, ?, ?)
-                """,
-                (tid, today, q["key"], q["target"], q["coins"], q["xp"]),
-            )
-
-    def _bump_quest(self, conn: sqlite3.Connection, tid: str, quest_key: str, step: int = 1) -> None:
-        today = get_today_ist()
-        self._ensure_quests(conn, tid, today)
-        conn.execute(
-            """
-            UPDATE user_quests
-            SET progress = MIN(target, progress + ?)
-            WHERE telegram_id = ? AND quest_date = ? AND quest_key = ?
-            """,
-            (step, tid, today, quest_key),
-        )
-
-    def _xp_gain_value(self, row: sqlite3.Row, base_xp: int) -> int:
-        if float(row["xp_boost_until"] or 0.0) > time.time():
-            return base_xp * 2
-        return base_xp
-
-    def _consume_luck_bonus(self, conn: sqlite3.Connection, row: sqlite3.Row, gross_profit: int) -> tuple[int, bool]:
-        """Consume 1 Fortune Charm charge for +10% bonus on positive game profits."""
-        if gross_profit <= 0 or int(row["luck_boost_charges"] or 0) <= 0:
-            return 0, False
-        bonus = int(round(gross_profit * 0.10))
-        if bonus <= 0:
-            return 0, False
-        conn.execute(
-            "UPDATE users SET luck_boost_charges = MAX(0, luck_boost_charges - 1) WHERE telegram_id = ?",
-            (row["telegram_id"],),
-        )
-        return bonus, True
-
     def _hydrate_rollover(self, conn: sqlite3.Connection, tid: str, today: str, this_week: str) -> sqlite3.Row | None:
         row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
         if row is None:
@@ -871,9 +797,15 @@ class SQLiteDatabase:
         d["inventory"] = {r[0]: int(r[1]) for r in conn.execute("SELECT item_id, quantity FROM user_inventory WHERE telegram_id = ? AND quantity > 0", (tid,)).fetchall()}
         d["card_total"] = int(conn.execute("SELECT COALESCE(SUM(quantity), 0) FROM user_cards WHERE telegram_id = ?", (tid,)).fetchone()[0])
         d["card_unique"] = int(conn.execute("SELECT COUNT(*) FROM user_cards WHERE telegram_id = ?", (tid,)).fetchone()[0])
-        gm = conn.execute("SELECT guild_id, role FROM guild_members WHERE telegram_id = ?", (tid,)).fetchone()
+        gm = conn.execute(
+            "SELECT gm.guild_id, gm.role, g.name AS guild_name, g.emoji AS guild_emoji "
+            "FROM guild_members gm JOIN guilds g ON g.id = gm.guild_id WHERE gm.telegram_id = ?",
+            (tid,),
+        ).fetchone()
         d["guild_id"] = int(gm["guild_id"]) if gm else None
         d["guild_role"] = gm["role"] if gm else None
+        d["guild_name"] = gm["guild_name"] if gm else None
+        d["guild_emoji"] = gm["guild_emoji"] if gm else None
         return d
 
     def _award_card_tx(self, conn: sqlite3.Connection, tid: str, card_id: str, qty: int = 1) -> None:
@@ -886,16 +818,15 @@ class SQLiteDatabase:
             (tid, card_id, qty, self._ts()),
         )
 
-    # --- Settings / Global State ---
-
-    def _sync_get_state_text(self, key: str) -> str:
-        with self._lock:
-            row = self._require_conn().execute("SELECT text_value FROM global_state WHERE key = ?", (key,)).fetchone()
-            return str(row[0]) if row else ""
+    # --- Global State ---
 
     async def get_auction_chat_id(self) -> str | None:
-        val = await asyncio.to_thread(self._sync_get_state_text, "auction_chat_id")
-        val = val.strip()
+        def _run() -> str:
+            with self._lock:
+                row = self._require_conn().execute("SELECT text_value FROM global_state WHERE key = 'auction_chat_id'").fetchone()
+                return str(row[0]).strip() if row else ""
+
+        val = await asyncio.to_thread(_run)
         return val or self.default_auction_chat_id
 
     async def set_auction_chat_id(self, chat_id: str) -> None:
@@ -934,7 +865,7 @@ class SQLiteDatabase:
 
         return await asyncio.to_thread(_run)
 
-    # --- Users & Profiles ---
+    # --- Users & Rank Snapshot ---
 
     def _sync_get_user(self, tid: str, name: str, username: str | None) -> dict[str, Any]:
         today, this_week, ts = get_today_ist(), get_week_key_ist(), self._ts()
@@ -942,10 +873,7 @@ class SQLiteDatabase:
             row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
             if row is None:
                 conn.execute(
-                    """
-                    INSERT INTO users (telegram_id, name, username, daily_date, weekly_key, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    "INSERT INTO users (telegram_id, name, username, daily_date, weekly_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (tid, name, username, today, this_week, ts, ts),
                 )
             else:
@@ -1030,7 +958,7 @@ class SQLiteDatabase:
     async def get_rank_snapshot(self, tid: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync_rank_snapshot, str(tid))
 
-    # --- Leaderboard ---
+    # --- 4-Page Leaderboard (Rich, Guilds, Level, Top 3 By Title) ---
 
     def _sync_leaderboard(self, page: int, caller_id: str | None) -> dict[str, Any]:
         with self._lock:
@@ -1074,89 +1002,98 @@ class SQLiteDatabase:
                             my_pos, my_val = idx + 1, int(gr[1])
                             break
                 return {"rows": rows, "total_guilds": total_g, "my_pos": my_pos, "my_val": my_val, "vault": vault}
-            rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, xp FROM users WHERE telegram_id != ? ORDER BY xp DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
-            caller = conn.execute("SELECT xp FROM users WHERE telegram_id = ?", (caller_id,)).fetchone() if caller_id else None
-            my_pos = (1 + int(conn.execute("SELECT COUNT(*) FROM users WHERE xp > ? AND telegram_id != ?", (caller[0], ANON_GROUP_ID)).fetchone()[0])) if caller else None
-            return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": int(caller[0]) if caller else 0, "vault": vault}
+            if page == 3:
+                rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, xp FROM users WHERE telegram_id != ? ORDER BY xp DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
+                caller = conn.execute("SELECT xp FROM users WHERE telegram_id = ?", (caller_id,)).fetchone() if caller_id else None
+                my_pos = (1 + int(conn.execute("SELECT COUNT(*) FROM users WHERE xp > ? AND telegram_id != ?", (caller[0], ANON_GROUP_ID)).fetchone()[0])) if caller else None
+                return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": int(caller[0]) if caller else 0, "vault": vault}
+
+            # Page 4: Top 3 players for each of the 3 main titles
+            sections: list[dict[str, Any]] = []
+            for tid_code in FEATURED_TITLE_IDS:
+                t_meta = find_store_item("titles", tid_code) or {"id": tid_code, "name": tid_code, "emoji": "👑"}
+                top_holders = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT u.telegram_id, u.name, u.balance
+                        FROM users u
+                        WHERE u.telegram_id != ?
+                          AND (u.equipped_title = ? OR EXISTS (
+                              SELECT 1 FROM user_titles ut WHERE ut.telegram_id = u.telegram_id AND ut.title_id = ?
+                          ))
+                        ORDER BY u.balance DESC
+                        LIMIT 3
+                        """,
+                        (ANON_GROUP_ID, tid_code, tid_code),
+                    ).fetchall()
+                ]
+                sections.append({"title": t_meta, "holders": top_holders})
+            return {"sections": sections, "total_users": total_users, "vault": vault}
 
     async def get_leaderboard(self, page: int, caller_id: str | None) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync_leaderboard, page, caller_id)
 
-    # --- Check-in with Streak Shield & Bonus ---
+    # --- Daily Check-in & Streak Bonus ---
 
-    def _sync_claim_checkin(self, tid: str) -> tuple[bool, dict[str, Any], int, int, bool]:
+    def _sync_claim_checkin(self, tid: str) -> tuple[bool, dict[str, Any], int, int]:
         today, yesterday = get_today_ist(), get_yesterday_ist()
         with self._tx() as conn:
             row = self._hydrate_rollover(conn, tid, today, get_week_key_ist())
             if row is None:
                 raise ValueError("User not found")
             if row["daily_checked_in"]:
-                return False, self._attach_relations(conn, row), 0, 0, False
-            shield_used = False
-            if row["last_checkin_date"] == yesterday:
-                streak = int(row["checkin_streak"]) + 1
-            elif row["last_checkin_date"] and int(row["checkin_streak"]) > 0 and int(row["streak_shields"]) > 0:
-                streak = int(row["checkin_streak"]) + 1
-                shield_used = True
-                conn.execute("UPDATE users SET streak_shields = MAX(0, streak_shields - 1) WHERE telegram_id = ?", (tid,))
-            else:
-                streak = 1
+                return False, self._attach_relations(conn, row), 0, 0
+            streak = (int(row["checkin_streak"]) + 1) if row["last_checkin_date"] == yesterday else 1
             streak_bonus = min(CONFIG["CHECKIN_STREAK_CAP"], max(0, (streak - 1) * CONFIG["CHECKIN_STREAK_STEP"]))
             total_reward = CONFIG["CHECKIN_REWARD"] + streak_bonus
-            xp_gain = self._xp_gain_value(row, CONFIG["XP"]["CHECKIN"])
             conn.execute(
                 """
                 UPDATE users SET daily_checked_in = 1, checkin_streak = ?, last_checkin_date = ?,
                        balance = balance + ?, xp = xp + ?, updated_at = ?
                 WHERE telegram_id = ?
                 """,
-                (streak, today, total_reward, xp_gain, self._ts(), tid),
+                (streak, today, total_reward, CONFIG["XP"]["CHECKIN"], self._ts(), tid),
             )
-            self._bump_quest(conn, tid, "q_checkin", 1)
-            note = f"Day {streak} streak (+${fmt(streak_bonus)})" + (" [Shield]" if shield_used else "")
-            self._log_txn(conn, "checkin", tid, total_reward, note=note)
+            self._log_txn(conn, "checkin", tid, total_reward, note=f"Day {streak} streak (+${fmt(streak_bonus)})")
             updated = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-            return True, self._attach_relations(conn, updated), total_reward, streak_bonus, shield_used
+            return True, self._attach_relations(conn, updated), total_reward, streak_bonus
 
-    async def claim_checkin(self, tg_user: TgUser) -> tuple[bool, dict[str, Any], int, int, bool]:
+    async def claim_checkin(self, tg_user: TgUser) -> tuple[bool, dict[str, Any], int, int]:
         await self.get_user(tg_user)
         return await asyncio.to_thread(self._sync_claim_checkin, str(tg_user.id))
 
     # --- Games: Dice, Jackpot, Quiz, Mines (/bid) ---
 
-    def _sync_try_start_dice(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
-        with self._tx() as conn:
-            row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
-            if row["daily_dice_used"] >= CONFIG["DICE_DAILY_LIMIT"]:
-                return "limit", dict(row)
-            if row["balance"] < amount:
-                return "balance", dict(row)
-            conn.execute("UPDATE users SET balance = balance - ?, daily_dice_used = daily_dice_used + 1, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
-            return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
-
     async def try_start_dice(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
-        return await asyncio.to_thread(self._sync_try_start_dice, tid, amount)
+        def _run() -> tuple[str, dict[str, Any]]:
+            with self._tx() as conn:
+                row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
+                if row["daily_dice_used"] >= CONFIG["DICE_DAILY_LIMIT"]:
+                    return "limit", dict(row)
+                if row["balance"] < amount:
+                    return "balance", dict(row)
+                conn.execute("UPDATE users SET balance = balance - ?, daily_dice_used = daily_dice_used + 1, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
+                return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
 
-    def _sync_settle_dice(self, tid: str, bet: int, rolled: int) -> tuple[dict[str, Any], int]:
+        return await asyncio.to_thread(_run)
+
+    async def settle_dice(self, tid: str, bet: int, rolled: int) -> dict[str, Any]:
         payout = bet * rolled
         profit = payout - bet
-        with self._tx() as conn:
-            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-            luck_bonus, _ = self._consume_luck_bonus(conn, row, profit)
-            xp_gain = self._xp_gain_value(row, CONFIG["XP"]["GAME_WIN"] if rolled > 1 else CONFIG["XP"]["GAME_PLAY"])
-            conn.execute(
-                "UPDATE users SET balance = balance + ?, wins = wins + ?, losses = losses + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                (payout + luck_bonus, 1 if rolled > 1 else 0, 0 if rolled > 1 else 1, xp_gain, self._ts(), tid),
-            )
-            self._bump_quest(conn, tid, "q_games", 1)
-            if rolled > 1:
-                self._bump_quest(conn, tid, "q_wins", 1)
-            if profit + luck_bonus > 0:
-                self._log_txn(conn, "dice", tid, profit + luck_bonus, note=f"Dice {rolled}x" + (f" (+${fmt(luck_bonus)} charm)" if luck_bonus else ""))
-            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()), luck_bonus
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if rolled > 1 else CONFIG["XP"]["GAME_PLAY"]
 
-    async def settle_dice(self, tid: str, bet: int, rolled: int) -> tuple[dict[str, Any], int]:
-        return await asyncio.to_thread(self._sync_settle_dice, tid, bet, rolled)
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, wins = wins + ?, losses = losses + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                    (payout, 1 if rolled > 1 else 0, 0 if rolled > 1 else 1, xp_gain, self._ts(), tid),
+                )
+                if profit > 0:
+                    self._log_txn(conn, "dice", tid, profit, note=f"Dice {rolled}x win")
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
 
     async def refund_dice(self, tid: str, amount: int) -> None:
         def _run() -> None:
@@ -1165,33 +1102,31 @@ class SQLiteDatabase:
 
         await asyncio.to_thread(_run)
 
-    def _sync_try_start_jackpot(self, tid: str) -> tuple[bool, dict[str, Any]]:
-        with self._tx() as conn:
-            row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
-            if row["daily_jackpot_used"] >= CONFIG["JACKPOT_DAILY_LIMIT"]:
-                return False, dict(row)
-            conn.execute("UPDATE users SET daily_jackpot_used = daily_jackpot_used + 1, updated_at = ? WHERE telegram_id = ?", (self._ts(), tid))
-            return True, dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
-
     async def try_start_jackpot(self, tid: str) -> tuple[bool, dict[str, Any]]:
-        return await asyncio.to_thread(self._sync_try_start_jackpot, tid)
+        def _run() -> tuple[bool, dict[str, Any]]:
+            with self._tx() as conn:
+                row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
+                if row["daily_jackpot_used"] >= CONFIG["JACKPOT_DAILY_LIMIT"]:
+                    return False, dict(row)
+                conn.execute("UPDATE users SET daily_jackpot_used = daily_jackpot_used + 1, updated_at = ? WHERE telegram_id = ?", (self._ts(), tid))
+                return True, dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
 
-    def _sync_settle_jackpot(self, tid: str, reward: int, match_label: str) -> dict[str, Any]:
-        with self._tx() as conn:
-            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-            xp_gain = self._xp_gain_value(row, CONFIG["XP"]["GAME_WIN"] if reward > 0 else CONFIG["XP"]["GAME_PLAY"])
-            conn.execute(
-                "UPDATE users SET balance = balance + ?, wins = wins + ?, losses = losses + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                (reward, 1 if reward > 0 else 0, 1 if reward == 0 else 0, xp_gain, self._ts(), tid),
-            )
-            self._bump_quest(conn, tid, "q_games", 1)
-            if reward > 0:
-                self._bump_quest(conn, tid, "q_wins", 1)
-                self._log_txn(conn, "jackpot", tid, reward, note=match_label)
-            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+        return await asyncio.to_thread(_run)
 
     async def settle_jackpot(self, tid: str, reward: int, match_label: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync_settle_jackpot, tid, reward, match_label)
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if reward > 0 else CONFIG["XP"]["GAME_PLAY"]
+
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, wins = wins + ?, losses = losses + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                    (reward, 1 if reward > 0 else 0, 1 if reward == 0 else 0, xp_gain, self._ts(), tid),
+                )
+                if reward > 0:
+                    self._log_txn(conn, "jackpot", tid, reward, note=match_label)
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
 
     async def refund_jackpot(self, tid: str) -> None:
         def _run() -> None:
@@ -1200,38 +1135,34 @@ class SQLiteDatabase:
 
         await asyncio.to_thread(_run)
 
-    def _sync_try_start_quiz(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
-        with self._tx() as conn:
-            row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
-            if row["daily_quiz_used"] >= CONFIG["QUIZ_DAILY_LIMIT"]:
-                return "limit", dict(row)
-            if row["balance"] < amount:
-                return "balance", dict(row)
-            conn.execute("UPDATE users SET balance = balance - ?, daily_quiz_used = daily_quiz_used + 1, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
-            return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
-
     async def try_start_quiz(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
-        return await asyncio.to_thread(self._sync_try_start_quiz, tid, amount)
+        def _run() -> tuple[str, dict[str, Any]]:
+            with self._tx() as conn:
+                row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
+                if row["daily_quiz_used"] >= CONFIG["QUIZ_DAILY_LIMIT"]:
+                    return "limit", dict(row)
+                if row["balance"] < amount:
+                    return "balance", dict(row)
+                conn.execute("UPDATE users SET balance = balance - ?, daily_quiz_used = daily_quiz_used + 1, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
+                return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
 
-    def _sync_settle_quiz(self, tid: str, bet: int, payout: int, is_right: bool, mode: str) -> tuple[dict[str, Any], int]:
-        with self._tx() as conn:
-            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-            xp_gain = self._xp_gain_value(row, CONFIG["XP"]["GAME_WIN"] if is_right else CONFIG["XP"]["GAME_PLAY"])
-            luck_bonus = 0
-            self._bump_quest(conn, tid, "q_games", 1)
-            if is_right:
-                luck_bonus, _ = self._consume_luck_bonus(conn, row, payout - bet)
-                self._bump_quest(conn, tid, "q_wins", 1)
-                conn.execute("UPDATE users SET balance = balance + ?, wins = wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?", (payout + luck_bonus, xp_gain, self._ts(), tid))
-                self._log_txn(conn, "quiz", tid, (payout - bet) + luck_bonus, note=f"Won {mode} quiz")
-            else:
-                conn.execute("UPDATE users SET losses = losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?", (xp_gain, self._ts(), tid))
-                self._add_vault(conn, bet)
-                self._log_txn(conn, "quiz", tid, -bet, note=f"Lost {mode} quiz")
-            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()), luck_bonus
+        return await asyncio.to_thread(_run)
 
-    async def settle_quiz(self, tid: str, bet: int, payout: int, is_right: bool, mode: str) -> tuple[dict[str, Any], int]:
-        return await asyncio.to_thread(self._sync_settle_quiz, tid, bet, payout, is_right, mode)
+    async def settle_quiz(self, tid: str, bet: int, payout: int, is_right: bool, mode: str) -> dict[str, Any]:
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if is_right else CONFIG["XP"]["GAME_PLAY"]
+
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                if is_right:
+                    conn.execute("UPDATE users SET balance = balance + ?, wins = wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?", (payout, xp_gain, self._ts(), tid))
+                    self._log_txn(conn, "quiz", tid, payout - bet, note=f"Won {mode} quiz")
+                else:
+                    conn.execute("UPDATE users SET losses = losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?", (xp_gain, self._ts(), tid))
+                    self._add_vault(conn, bet)
+                    self._log_txn(conn, "quiz", tid, -bet, note=f"Lost {mode} quiz")
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
 
     async def refund_quiz(self, tid: str, amount: int) -> None:
         def _run() -> None:
@@ -1240,42 +1171,38 @@ class SQLiteDatabase:
 
         await asyncio.to_thread(_run)
 
-    def _sync_try_start_bid(self, tid: str, amount: int) -> tuple[bool, dict[str, Any]]:
-        with self._tx() as conn:
-            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-            if row["balance"] < amount:
-                return False, dict(row)
-            conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
-            return True, dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
-
     async def try_start_bid(self, tid: str, amount: int) -> tuple[bool, dict[str, Any]]:
-        return await asyncio.to_thread(self._sync_try_start_bid, tid, amount)
+        def _run() -> tuple[bool, dict[str, Any]]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if row["balance"] < amount:
+                    return False, dict(row)
+                conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
+                return True, dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
 
-    def _sync_settle_bid(self, tid: str, bet: int, payout: int, won: bool, mult: float, mode: str) -> tuple[dict[str, Any], int]:
-        with self._tx() as conn:
-            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-            xp_gain = self._xp_gain_value(row, CONFIG["XP"]["GAME_WIN"] if won else CONFIG["XP"]["GAME_PLAY"])
-            luck_bonus = 0
-            self._bump_quest(conn, tid, "q_games", 1)
-            if won:
-                luck_bonus, _ = self._consume_luck_bonus(conn, row, payout - bet)
-                self._bump_quest(conn, tid, "q_wins", 1)
-                conn.execute(
-                    "UPDATE users SET balance = balance + ?, wins = wins + 1, bid_wins = bid_wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                    (payout + luck_bonus, xp_gain, self._ts(), tid),
-                )
-                self._log_txn(conn, "bid", tid, (payout - bet) + luck_bonus, note=f"Mines {mode} cashout {mult:.1f}x")
-            else:
-                conn.execute(
-                    "UPDATE users SET losses = losses + 1, bid_losses = bid_losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                    (xp_gain, self._ts(), tid),
-                )
-                self._add_vault(conn, bet)
-                self._log_txn(conn, "bid", tid, -bet, note=f"Mines {mode} bomb hit")
-            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()), luck_bonus
+        return await asyncio.to_thread(_run)
 
-    async def settle_bid(self, tid: str, bet: int, payout: int, won: bool, mult: float, mode: str) -> tuple[dict[str, Any], int]:
-        return await asyncio.to_thread(self._sync_settle_bid, tid, bet, payout, won, mult, mode)
+    async def settle_bid(self, tid: str, bet: int, payout: int, won: bool, mult: float, mode: str) -> dict[str, Any]:
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if won else CONFIG["XP"]["GAME_PLAY"]
+
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                if won:
+                    conn.execute(
+                        "UPDATE users SET balance = balance + ?, wins = wins + 1, bid_wins = bid_wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                        (payout, xp_gain, self._ts(), tid),
+                    )
+                    self._log_txn(conn, "bid", tid, payout - bet, note=f"Mines {mode} cashout {mult:.1f}x")
+                else:
+                    conn.execute(
+                        "UPDATE users SET losses = losses + 1, bid_losses = bid_losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                        (xp_gain, self._ts(), tid),
+                    )
+                    self._add_vault(conn, bet)
+                    self._log_txn(conn, "bid", tid, -bet, note=f"Mines {mode} bomb hit")
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
 
     async def refund_bid(self, tid: str, amount: int) -> None:
         def _run() -> None:
@@ -1284,7 +1211,7 @@ class SQLiteDatabase:
 
         await asyncio.to_thread(_run)
 
-    # --- PvP Duels & Transfers ---
+    # --- Attack (PvP) & Transfers ---
 
     async def apply_attack_reject_penalty(self, defender_id: str) -> tuple[int, int]:
         def _run() -> tuple[int, int]:
@@ -1296,7 +1223,7 @@ class SQLiteDatabase:
                 if penalty > 0:
                     conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (penalty, self._ts(), defender_id))
                     self._add_vault(conn, penalty)
-                    self._log_txn(conn, "attack", defender_id, -penalty, note="Duel declined penalty (5% to vault)")
+                    self._log_txn(conn, "attack", defender_id, -penalty, note="Attack declined penalty (5% to vault)")
                 return penalty, int(conn.execute("SELECT balance FROM users WHERE telegram_id = ?", (defender_id,)).fetchone()[0])
 
         return await asyncio.to_thread(_run)
@@ -1326,21 +1253,16 @@ class SQLiteDatabase:
         def _run() -> tuple[dict[str, Any], dict[str, Any]]:
             with self._tx() as conn:
                 ts = self._ts()
-                w_row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (w_id,)).fetchone()
-                l_row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (l_id,)).fetchone()
                 conn.execute(
                     "UPDATE users SET balance = balance + ?, wins = wins + 1, attack_wins = attack_wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                    (refund + stolen, self._xp_gain_value(w_row, CONFIG["XP"]["GAME_WIN"]), ts, w_id),
+                    (refund + stolen, CONFIG["XP"]["GAME_WIN"], ts, w_id),
                 )
                 conn.execute(
                     "UPDATE users SET losses = losses + 1, attack_losses = attack_losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                    (self._xp_gain_value(l_row, CONFIG["XP"]["GAME_PLAY"]), ts, l_id),
+                    (CONFIG["XP"]["GAME_PLAY"], ts, l_id),
                 )
-                self._bump_quest(conn, w_id, "q_games", 1)
-                self._bump_quest(conn, w_id, "q_wins", 1)
-                self._bump_quest(conn, l_id, "q_games", 1)
-                self._log_txn(conn, "attack", w_id, stolen, target_id=l_id, note="Duel win (25% spoils)")
-                self._log_txn(conn, "attack", l_id, -stolen, target_id=w_id, note="Duel defeat (-25%)")
+                self._log_txn(conn, "attack", w_id, stolen, target_id=l_id, note="Attack win (25% spoils)")
+                self._log_txn(conn, "attack", l_id, -stolen, target_id=w_id, note="Attack defeat (-25%)")
                 return (
                     dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (w_id,)).fetchone()),
                     dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (l_id,)).fetchone()),
@@ -1382,24 +1304,23 @@ class SQLiteDatabase:
 
         return await asyncio.to_thread(_run)
 
-    # --- Expanded Store (Titles, Frames, Auras, Artifacts, Passes, Boosters, Crates) ---
+    # --- Store (6 Sections: Titles, Frames, Auras, Artifacts, Passes, Crates) ---
 
     def _sync_buy_store_item(self, tid: str, cat_key: str, item: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         is_title = cat_key == "titles"
         is_frame = cat_key == "frames"
         is_aura = cat_key == "auras"
-        is_consumable = cat_key in ("boosters", "crates")
+        is_crate = cat_key == "crates"
         with self._tx() as conn:
             u = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
             if not u:
                 return "missing", None
-            if not is_consumable:
+            if not is_crate:
                 if is_title:
                     if conn.execute("SELECT 1 FROM user_titles WHERE telegram_id = ? AND title_id = ?", (tid, item["id"])).fetchone():
                         return "owned", self._attach_relations(conn, u)
-                else:
-                    if conn.execute("SELECT 1 FROM user_inventory WHERE telegram_id = ? AND item_id = ? AND quantity > 0", (tid, item["id"])).fetchone():
-                        return "owned", self._attach_relations(conn, u)
+                elif conn.execute("SELECT 1 FROM user_inventory WHERE telegram_id = ? AND item_id = ? AND quantity > 0", (tid, item["id"])).fetchone():
+                    return "owned", self._attach_relations(conn, u)
             if u["balance"] < item["price"]:
                 return "balance", self._attach_relations(conn, u)
 
@@ -1408,16 +1329,6 @@ class SQLiteDatabase:
             if is_title:
                 conn.execute("INSERT INTO user_titles (telegram_id, title_id, unlocked_at) VALUES (?, ?, ?)", (tid, item["id"], ts))
                 conn.execute("UPDATE users SET equipped_title = ? WHERE telegram_id = ?", (item["id"], tid))
-            elif cat_key == "boosters":
-                if item["id"] == "B01":
-                    base = max(time.time(), float(u["xp_boost_until"] or 0.0))
-                    conn.execute("UPDATE users SET xp_boost_until = ? WHERE telegram_id = ?", (base + 86400.0, tid))
-                elif item["id"] == "B02":
-                    conn.execute("UPDATE users SET luck_boost_charges = luck_boost_charges + 3 WHERE telegram_id = ?", (tid,))
-                elif item["id"] == "B03":
-                    conn.execute("UPDATE users SET streak_shields = streak_shields + 1 WHERE telegram_id = ?", (tid,))
-                elif item["id"] == "B04":
-                    conn.execute("UPDATE users SET xp = xp + 500 WHERE telegram_id = ?", (tid,))
             else:
                 conn.execute(
                     """
@@ -1468,13 +1379,12 @@ class SQLiteDatabase:
             conn.execute("UPDATE user_inventory SET quantity = quantity - 1 WHERE telegram_id = ? AND item_id = ?", (tid, crate_id))
 
             roll = random.random()
-            result: dict[str, Any]
             if crate_id == "K01":
                 if roll < 0.55:
                     coins = random.randint(1_000, 8_000)
                     conn.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (coins, tid))
                     self._log_txn(conn, "crate", tid, coins, note="Bronze Crate coins")
-                    result = {"kind": "coins", "amount": coins, "label": f"${fmt(coins)} coins"}
+                    result: dict[str, Any] = {"kind": "coins", "amount": coins, "label": f"${fmt(coins)} coins"}
                 else:
                     rarity = "Rare" if roll > 0.85 else "Common"
                     cards = conn.execute("SELECT * FROM card_catalog WHERE rarity = ?", (rarity,)).fetchall() or conn.execute("SELECT * FROM card_catalog").fetchall()
@@ -1483,23 +1393,19 @@ class SQLiteDatabase:
                     self._log_txn(conn, "crate", tid, 0, note=f"Bronze Crate card [{pick['card_id']}]")
                     result = {"kind": "card", "card": pick, "label": f"[{pick['card_id']}] {pick['name']} ({pick['rarity']})"}
             elif crate_id == "K02":
-                if roll < 0.45:
+                if roll < 0.50:
                     coins = random.randint(8_000, 45_000)
                     conn.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (coins, tid))
                     self._log_txn(conn, "crate", tid, coins, note="Prism Crate coins")
                     result = {"kind": "coins", "amount": coins, "label": f"${fmt(coins)} coins"}
-                elif roll < 0.60:
-                    conn.execute("UPDATE users SET luck_boost_charges = luck_boost_charges + 2, xp = xp + 200 WHERE telegram_id = ?", (tid,))
-                    self._log_txn(conn, "crate", tid, 0, note="Prism Crate perk bundle")
-                    result = {"kind": "perk", "label": "2× Fortune Charm charges + 200 XP"}
                 else:
-                    rarity = "Epic" if roll > 0.82 else "Rare"
+                    rarity = "Epic" if roll > 0.80 else "Rare"
                     cards = conn.execute("SELECT * FROM card_catalog WHERE rarity = ?", (rarity,)).fetchall() or conn.execute("SELECT * FROM card_catalog").fetchall()
                     pick = dict(random.choice(cards))
                     self._award_card_tx(conn, tid, pick["card_id"], 1)
                     self._log_txn(conn, "crate", tid, 0, note=f"Prism Crate card [{pick['card_id']}]")
                     result = {"kind": "card", "card": pick, "label": f"[{pick['card_id']}] {pick['name']} ({pick['rarity']})"}
-            else:  # K03 Mythic Crate
+            else:
                 if roll < 0.40:
                     coins = random.randint(35_000, 180_000)
                     conn.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (coins, tid))
@@ -1567,62 +1473,15 @@ class SQLiteDatabase:
                 if not card:
                     return None
                 d = dict(card)
-                stats = conn.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(quantity), 0) FROM user_cards WHERE card_id = ?",
-                    (d["card_id"],),
-                ).fetchone()
-                d["owner_count"] = int(stats[0])
-                d["total_supply"] = int(stats[1])
-                auc = conn.execute(
-                    "SELECT * FROM auctions WHERE card_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
-                    (d["card_id"],),
-                ).fetchone()
+                stats = conn.execute("SELECT COUNT(*), COALESCE(SUM(quantity), 0) FROM user_cards WHERE card_id = ?", (d["card_id"],)).fetchone()
+                d["owner_count"], d["total_supply"] = int(stats[0]), int(stats[1])
+                auc = conn.execute("SELECT * FROM auctions WHERE card_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1", (d["card_id"],)).fetchone()
                 d["active_auction"] = dict(auc) if auc else None
                 return d
 
         return await asyncio.to_thread(_run)
 
     # --- Auctions (Wizard Publish, Live Escrow Bidding, Close & Award) ---
-
-    def _sync_create_auction(
-        self,
-        *,
-        card_id: str,
-        name: str,
-        anime: str,
-        rarity: str,
-        photo_file_id: str,
-        starting_bid: int,
-        ends_at_ts: float,
-        created_by: str,
-    ) -> dict[str, Any]:
-        cid = normalize_card_id(card_id) or card_id.upper()
-        ts = self._ts()
-        with self._tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO card_catalog (card_id, name, anime, rarity, photo_file_id, description, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(card_id) DO UPDATE SET
-                    name = excluded.name,
-                    anime = excluded.anime,
-                    rarity = excluded.rarity,
-                    photo_file_id = excluded.photo_file_id
-                """,
-                (cid, name.strip()[:48], anime.strip()[:36] or "Exclusive Drop", rarity, photo_file_id, f"Auction Edition #{cid}", created_by, ts),
-            )
-            cur = conn.execute(
-                """
-                INSERT INTO auctions (card_id, status, starting_bid, current_bid, highest_bidder_id, bid_count, ends_at_ts, created_by, created_at)
-                VALUES (?, 'open', ?, 0, NULL, 0, ?, ?, ?)
-                """,
-                (cid, starting_bid, ends_at_ts, created_by, ts),
-            )
-            auc_id = int(cur.lastrowid)
-            return self._load_auction_joined(conn, auc_id)
-
-    async def create_auction(self, **kwargs: Any) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync_create_auction, **kwargs)
 
     def _load_auction_joined(self, conn: sqlite3.Connection, auction_id: int) -> dict[str, Any] | None:
         row = conn.execute(
@@ -1637,6 +1496,43 @@ class SQLiteDatabase:
             (int(auction_id),),
         ).fetchone()
         return dict(row) if row else None
+
+    async def create_auction(
+        self,
+        *,
+        card_id: str,
+        name: str,
+        anime: str,
+        rarity: str,
+        photo_file_id: str,
+        starting_bid: int,
+        ends_at_ts: float,
+        created_by: str,
+    ) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            cid = normalize_card_id(card_id) or card_id.upper()
+            ts = self._ts()
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO card_catalog (card_id, name, anime, rarity, photo_file_id, description, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(card_id) DO UPDATE SET
+                        name = excluded.name, anime = excluded.anime,
+                        rarity = excluded.rarity, photo_file_id = excluded.photo_file_id
+                    """,
+                    (cid, name.strip()[:48], anime.strip()[:36] or "Exclusive Drop", rarity, photo_file_id, f"Auction Edition #{cid}", created_by, ts),
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO auctions (card_id, status, starting_bid, current_bid, highest_bidder_id, bid_count, ends_at_ts, created_by, created_at)
+                    VALUES (?, 'open', ?, 0, NULL, 0, ?, ?, ?)
+                    """,
+                    (cid, starting_bid, ends_at_ts, created_by, ts),
+                )
+                return self._load_auction_joined(conn, int(cur.lastrowid))
+
+        return await asyncio.to_thread(_run)
 
     async def get_auction(self, auction_id: int) -> dict[str, Any] | None:
         def _run() -> dict[str, Any] | None:
@@ -1686,121 +1582,56 @@ class SQLiteDatabase:
 
         await asyncio.to_thread(_run)
 
-    def _sync_place_bid(self, auction_id: int, bidder_id: str, amount: int) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
-        """Atomically escrow new bid and refund previous high bidder inside one ACID tx."""
-        with self._tx() as conn:
-            auc = conn.execute("SELECT * FROM auctions WHERE id = ?", (int(auction_id),)).fetchone()
-            if not auc or auc["status"] != "open":
-                return "closed", None, {}
-            if auc["ends_at_ts"] > 0 and time.time() >= float(auc["ends_at_ts"]):
-                return "expired", None, {}
-            min_bid = calc_next_min_bid(int(auc["current_bid"]), int(auc["starting_bid"]), int(auc["bid_count"]))
-            if amount < min_bid:
-                return "too_low", self._load_auction_joined(conn, auction_id), {"min_bid": min_bid}
-            if auc["highest_bidder_id"] == bidder_id:
-                return "already_top", self._load_auction_joined(conn, auction_id), {}
-            bidder = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (bidder_id,)).fetchone()
-            if not bidder or bidder["balance"] < amount:
-                return "low_balance", self._load_auction_joined(conn, auction_id), {"balance": int(bidder["balance"]) if bidder else 0}
-
-            prev_bidder_id = auc["highest_bidder_id"]
-            prev_bid = int(auc["current_bid"])
-            ts = self._ts()
-
-            # Refund previous high bidder atomically
-            if prev_bidder_id and prev_bid > 0:
-                conn.execute("UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?", (prev_bid, ts, prev_bidder_id))
-                self._log_txn(conn, "auction", prev_bidder_id, prev_bid, note=f"Outbid refund (Lot #{auction_id})")
-
-            # Escrow new bid
-            conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (amount, ts, bidder_id))
-            self._log_txn(conn, "auction", bidder_id, -amount, note=f"Bid escrow Lot #{auction_id} [{auc['card_id']}]")
-            conn.execute(
-                "UPDATE auctions SET current_bid = ?, highest_bidder_id = ?, bid_count = bid_count + 1 WHERE id = ?",
-                (amount, bidder_id, int(auction_id)),
-            )
-            conn.execute(
-                "INSERT INTO auction_bids (auction_id, bidder_id, amount, created_at) VALUES (?, ?, ?, ?)",
-                (int(auction_id), bidder_id, amount, ts),
-            )
-            updated = self._load_auction_joined(conn, auction_id)
-            return "ok", updated, {"prev_bidder_id": prev_bidder_id, "prev_bid": prev_bid}
-
     async def place_bid(self, auction_id: int, bidder_id: str, amount: int) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
-        return await asyncio.to_thread(self._sync_place_bid, auction_id, bidder_id, amount)
-
-    def _sync_close_auction(self, auction_id: int, cancel: bool = False) -> tuple[str, dict[str, Any] | None]:
-        with self._tx() as conn:
-            auc = conn.execute("SELECT * FROM auctions WHERE id = ?", (int(auction_id),)).fetchone()
-            if not auc or auc["status"] != "open":
-                return "not_open", self._load_auction_joined(conn, auction_id)
-            ts = self._ts()
-            winner_id = auc["highest_bidder_id"]
-            top_bid = int(auc["current_bid"])
-            if cancel:
-                if winner_id and top_bid > 0:
-                    conn.execute("UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?", (top_bid, ts, winner_id))
-                    self._log_txn(conn, "auction", winner_id, top_bid, note=f"Cancelled Lot #{auction_id} refund")
-                conn.execute("UPDATE auctions SET status = 'cancelled', closed_at = ? WHERE id = ?", (ts, int(auction_id)))
-                return "cancelled", self._load_auction_joined(conn, auction_id)
-
-            conn.execute("UPDATE auctions SET status = 'closed', closed_at = ? WHERE id = ?", (ts, int(auction_id)))
-            if winner_id and top_bid > 0:
-                self._award_card_tx(conn, winner_id, auc["card_id"], 1)
-                self._add_vault(conn, top_bid)
-                self._log_txn(conn, "auction", winner_id, 0, note=f"Won Lot #{auction_id} [{auc['card_id']}]")
-                return "sold", self._load_auction_joined(conn, auction_id)
-            return "unsold", self._load_auction_joined(conn, auction_id)
-
-    async def close_auction(self, auction_id: int, cancel: bool = False) -> tuple[str, dict[str, Any] | None]:
-        return await asyncio.to_thread(self._sync_close_auction, auction_id, cancel)
-
-    # --- Daily Quests ---
-
-    async def get_quests(self, tid: str) -> list[dict[str, Any]]:
-        def _run() -> list[dict[str, Any]]:
-            today = get_today_ist()
+        def _run() -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
             with self._tx() as conn:
-                self._ensure_quests(conn, tid, today)
-                rows = conn.execute(
-                    "SELECT * FROM user_quests WHERE telegram_id = ? AND quest_date = ? ORDER BY rowid",
-                    (tid, today),
-                ).fetchall()
-                meta = {q["key"]: q for q in QUEST_DEFS}
-                out = []
-                for r in rows:
-                    d = dict(r)
-                    m = meta.get(d["quest_key"], {"title": d["quest_key"], "desc": ""})
-                    d["title"], d["desc"] = m["title"], m["desc"]
-                    out.append(d)
-                return out
+                auc = conn.execute("SELECT * FROM auctions WHERE id = ?", (int(auction_id),)).fetchone()
+                if not auc or auc["status"] != "open":
+                    return "closed", None, {}
+                if auc["ends_at_ts"] > 0 and time.time() >= float(auc["ends_at_ts"]):
+                    return "expired", None, {}
+                min_bid = calc_next_min_bid(int(auc["current_bid"]), int(auc["starting_bid"]), int(auc["bid_count"]))
+                if amount < min_bid:
+                    return "too_low", self._load_auction_joined(conn, auction_id), {"min_bid": min_bid}
+                if auc["highest_bidder_id"] == bidder_id:
+                    return "already_top", self._load_auction_joined(conn, auction_id), {}
+                bidder = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (bidder_id,)).fetchone()
+                if not bidder or bidder["balance"] < amount:
+                    return "low_balance", self._load_auction_joined(conn, auction_id), {"balance": int(bidder["balance"]) if bidder else 0}
+
+                prev_bidder_id, prev_bid = auc["highest_bidder_id"], int(auc["current_bid"])
+                ts = self._ts()
+                if prev_bidder_id and prev_bid > 0:
+                    conn.execute("UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?", (prev_bid, ts, prev_bidder_id))
+                    self._log_txn(conn, "auction", prev_bidder_id, prev_bid, note=f"Outbid refund (Lot #{auction_id})")
+                conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (amount, ts, bidder_id))
+                self._log_txn(conn, "auction", bidder_id, -amount, note=f"Bid escrow Lot #{auction_id} [{auc['card_id']}]")
+                conn.execute("UPDATE auctions SET current_bid = ?, highest_bidder_id = ?, bid_count = bid_count + 1 WHERE id = ?", (amount, bidder_id, int(auction_id)))
+                conn.execute("INSERT INTO auction_bids (auction_id, bidder_id, amount, created_at) VALUES (?, ?, ?, ?)", (int(auction_id), bidder_id, amount, ts))
+                return "ok", self._load_auction_joined(conn, auction_id), {"prev_bidder_id": prev_bidder_id, "prev_bid": prev_bid}
 
         return await asyncio.to_thread(_run)
 
-    async def claim_quest(self, tid: str, quest_key: str) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
-        def _run() -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
-            today = get_today_ist()
+    async def close_auction(self, auction_id: int, cancel: bool = False) -> tuple[str, dict[str, Any] | None]:
+        def _run() -> tuple[str, dict[str, Any] | None]:
             with self._tx() as conn:
-                q = conn.execute(
-                    "SELECT * FROM user_quests WHERE telegram_id = ? AND quest_date = ? AND quest_key = ?",
-                    (tid, today, quest_key),
-                ).fetchone()
-                if not q:
-                    return "missing", None, None
-                if q["claimed"]:
-                    return "claimed", dict(q), None
-                if int(q["progress"]) < int(q["target"]):
-                    return "incomplete", dict(q), None
-                u = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-                xp_gain = self._xp_gain_value(u, int(q["reward_xp"]))
-                conn.execute("UPDATE user_quests SET claimed = 1 WHERE telegram_id = ? AND quest_date = ? AND quest_key = ?", (tid, today, quest_key))
-                conn.execute(
-                    "UPDATE users SET balance = balance + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                    (int(q["reward_coins"]), xp_gain, self._ts(), tid),
-                )
-                self._log_txn(conn, "quest", tid, int(q["reward_coins"]), note=f"Quest completed ({quest_key})")
-                u_new = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
-                return "ok", dict(q), self._attach_relations(conn, u_new)
+                auc = conn.execute("SELECT * FROM auctions WHERE id = ?", (int(auction_id),)).fetchone()
+                if not auc or auc["status"] != "open":
+                    return "not_open", self._load_auction_joined(conn, auction_id)
+                ts, winner_id, top_bid = self._ts(), auc["highest_bidder_id"], int(auc["current_bid"])
+                if cancel:
+                    if winner_id and top_bid > 0:
+                        conn.execute("UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?", (top_bid, ts, winner_id))
+                        self._log_txn(conn, "auction", winner_id, top_bid, note=f"Cancelled Lot #{auction_id} refund")
+                    conn.execute("UPDATE auctions SET status = 'cancelled', closed_at = ? WHERE id = ?", (ts, int(auction_id)))
+                    return "cancelled", self._load_auction_joined(conn, auction_id)
+                conn.execute("UPDATE auctions SET status = 'closed', closed_at = ? WHERE id = ?", (ts, int(auction_id)))
+                if winner_id and top_bid > 0:
+                    self._award_card_tx(conn, winner_id, auc["card_id"], 1)
+                    self._add_vault(conn, top_bid)
+                    self._log_txn(conn, "auction", winner_id, 0, note=f"Won Lot #{auction_id} [{auc['card_id']}]")
+                    return "sold", self._load_auction_joined(conn, auction_id)
+                return "unsold", self._load_auction_joined(conn, auction_id)
 
         return await asyncio.to_thread(_run)
 
@@ -1810,12 +1641,8 @@ class SQLiteDatabase:
         def _run() -> dict[str, Any] | None:
             with self._lock:
                 row = self._require_conn().execute(
-                    """
-                    SELECT a.*, u.name, u.username
-                    FROM bot_admins a
-                    LEFT JOIN users u ON u.telegram_id = a.telegram_id
-                    WHERE a.telegram_id = ?
-                    """,
+                    "SELECT a.*, COALESCE(u.name, 'User ' || a.telegram_id) AS name, u.username "
+                    "FROM bot_admins a LEFT JOIN users u ON u.telegram_id = a.telegram_id WHERE a.telegram_id = ?",
                     (str(tid),),
                 ).fetchone()
                 return dict(row) if row else None
@@ -1826,12 +1653,8 @@ class SQLiteDatabase:
         def _run() -> list[dict[str, Any]]:
             with self._lock:
                 rows = self._require_conn().execute(
-                    """
-                    SELECT a.*, COALESCE(u.name, 'User ' || a.telegram_id) AS name, u.username
-                    FROM bot_admins a
-                    LEFT JOIN users u ON u.telegram_id = a.telegram_id
-                    ORDER BY a.added_at ASC
-                    """
+                    "SELECT a.*, COALESCE(u.name, 'User ' || a.telegram_id) AS name, u.username "
+                    "FROM bot_admins a LEFT JOIN users u ON u.telegram_id = a.telegram_id ORDER BY a.added_at ASC"
                 ).fetchall()
                 return [dict(r) for r in rows]
 
@@ -1841,11 +1664,8 @@ class SQLiteDatabase:
         def _run() -> dict[str, Any]:
             with self._tx() as conn:
                 conn.execute(
-                    """
-                    INSERT INTO bot_admins (telegram_id, perm_auction, perm_gift, perm_notify, perm_stats, added_by, added_at)
-                    VALUES (?, 1, 0, 0, 1, ?, ?)
-                    ON CONFLICT(telegram_id) DO NOTHING
-                    """,
+                    "INSERT INTO bot_admins (telegram_id, perm_auction, perm_gift, perm_notify, perm_stats, added_by, added_at) "
+                    "VALUES (?, 1, 0, 0, 1, ?, ?) ON CONFLICT(telegram_id) DO NOTHING",
                     (str(target_id), str(added_by), self._ts()),
                 )
                 row = conn.execute(
@@ -1860,8 +1680,7 @@ class SQLiteDatabase:
     async def remove_admin(self, target_id: str) -> bool:
         def _run() -> bool:
             with self._tx() as conn:
-                cur = conn.execute("DELETE FROM bot_admins WHERE telegram_id = ?", (str(target_id),))
-                return cur.rowcount > 0
+                return conn.execute("DELETE FROM bot_admins WHERE telegram_id = ?", (str(target_id),)).rowcount > 0
 
         return await asyncio.to_thread(_run)
 
@@ -1875,8 +1694,7 @@ class SQLiteDatabase:
                 row = conn.execute(f"SELECT {col} FROM bot_admins WHERE telegram_id = ?", (str(target_id),)).fetchone()
                 if not row:
                     return None
-                nxt = 0 if row[0] else 1
-                conn.execute(f"UPDATE bot_admins SET {col} = ? WHERE telegram_id = ?", (nxt, str(target_id)))
+                conn.execute(f"UPDATE bot_admins SET {col} = ? WHERE telegram_id = ?", (0 if row[0] else 1, str(target_id)))
                 out = conn.execute(
                     "SELECT a.*, COALESCE(u.name, 'User ' || a.telegram_id) AS name, u.username "
                     "FROM bot_admins a LEFT JOIN users u ON u.telegram_id = a.telegram_id WHERE a.telegram_id = ?",
@@ -1886,7 +1704,7 @@ class SQLiteDatabase:
 
         return await asyncio.to_thread(_run)
 
-    # --- Guilds (Normalized Foreign-Key Tables) ---
+    # --- Guilds ---
 
     def _load_guild_dict(self, conn: sqlite3.Connection, guild_id: int) -> dict[str, Any] | None:
         g = conn.execute("SELECT * FROM guilds WHERE id = ?", (int(guild_id),)).fetchone()
@@ -1899,12 +1717,9 @@ class SQLiteDatabase:
         d["members"] = [
             dict(r)
             for r in conn.execute(
-                """
-                SELECT u.telegram_id, u.name, u.username, u.balance, u.xp, gm.role
-                FROM guild_members gm JOIN users u ON u.telegram_id = gm.telegram_id
-                WHERE gm.guild_id = ? AND u.telegram_id != ?
-                ORDER BY u.balance DESC
-                """,
+                "SELECT u.telegram_id, u.name, u.username, u.balance, u.xp, gm.role "
+                "FROM guild_members gm JOIN users u ON u.telegram_id = gm.telegram_id "
+                "WHERE gm.guild_id = ? AND u.telegram_id != ? ORDER BY u.balance DESC",
                 (guild_id, ANON_GROUP_ID),
             ).fetchall()
         ]
@@ -2083,7 +1898,7 @@ class SQLiteDatabase:
 
         return await asyncio.to_thread(_run)
 
-    # --- Owner Gift, Ledger, Stats, Hot Backup & Group XP ---
+    # --- Staff Gift, Ledger, Stats, Hot Backup & Group XP ---
 
     async def grant_gift(self, target_id: str, amount: int) -> dict[str, Any] | None:
         def _run() -> dict[str, Any] | None:
@@ -2149,19 +1964,17 @@ class SQLiteDatabase:
 
         def _run() -> None:
             with self._tx() as conn:
-                row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
-                xp_gain = self._xp_gain_value(row, CONFIG["XP"]["MSG"])
+                self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
                 conn.execute(
                     "UPDATE users SET daily_msgs = daily_msgs + 1, weekly_msgs = weekly_msgs + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
-                    (xp_gain, self._ts(), tid),
+                    (CONFIG["XP"]["MSG"], self._ts(), tid),
                 )
-                self._bump_quest(conn, tid, "q_msgs", 1)
 
         await asyncio.to_thread(_run)
 
 
 # ============================================================================
-# 5. RATE LIMITER, AUTO-DELETE, SESSION STORE & PERMISSIONS
+# 5. RATE LIMITER, SESSION STORE & PERMISSIONS
 # ============================================================================
 
 class RateLimiter:
@@ -2184,55 +1997,9 @@ class RateLimiter:
         return True
 
 
-class AutoDeleteManager:
-    """Track non-game message auto-delete tasks and cancel cleanly on shutdown."""
-
-    def __init__(self) -> None:
-        self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
-
-    def clear(self, chat_id: int | None, message_id: int | None) -> None:
-        if not chat_id or not message_id:
-            return
-        task = self._tasks.pop((chat_id, message_id), None)
-        if task and not task.done():
-            task.cancel()
-
-    def schedule(self, app: Application, chat_id: int, message_id: int, delay: float | None = None) -> None:
-        self.clear(chat_id, message_id)
-        wait_s = float(CONFIG["AUTO_DELETE_SEC"] if delay is None else delay)
-
-        async def _worker() -> None:
-            try:
-                await asyncio.sleep(wait_s)
-                await app.bot.delete_message(chat_id=chat_id, message_id=message_id)
-            except (asyncio.CancelledError, BadRequest, Forbidden, NetworkError, TimedOut):
-                return
-            finally:
-                self._tasks.pop((chat_id, message_id), None)
-
-        self._tasks[(chat_id, message_id)] = asyncio.create_task(_worker())
-
-    def track(self, app: Application, msg: Message | None) -> None:
-        if msg is not None:
-            self.schedule(app, msg.chat_id, msg.message_id)
-
-    def touch_query(self, app: Application, update: Update) -> None:
-        msg = update.callback_query.message if update.callback_query else None
-        if isinstance(msg, Message):
-            self.schedule(app, msg.chat_id, msg.message_id)
-
-    async def shutdown(self) -> None:
-        tasks = list(self._tasks.values())
-        self._tasks.clear()
-        for t in tasks:
-            t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-
 @dataclass
 class SessionStore:
-    """In-memory active games, duels, transfers, wizards, and input prompts."""
+    """In-memory active games, attacks, transfers, wizards, and input prompts."""
 
     cooldown_sec: float = 1.0
     active_mines: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -2243,7 +2010,6 @@ class SessionStore:
     auction_wizards: dict[str, dict[str, Any]] = field(default_factory=dict)
     input_prompts: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_locks: set[str] = field(default_factory=set)
-    auto_delete: AutoDeleteManager = field(default_factory=AutoDeleteManager)
     command_limiter: RateLimiter = field(init=False)
     xp_limiter: RateLimiter = field(init=False)
 
@@ -2260,7 +2026,7 @@ class SessionStore:
     def find_pending_transfer(self, tid: str) -> dict[str, Any] | None:
         return next((t for t in self.active_transfers.values() if t["senderId"] == tid and t["status"] == "pending"), None)
 
-    def cleanup_invites(self) -> None:
+    def cleanup_stale(self) -> None:
         now = time.monotonic()
         for k in [k for k, v in self.active_guild_invites.items() if now - v["created_at"] >= CONFIG["GUILD_INVITE_EXPIRE_SEC"]]:
             self.active_guild_invites.pop(k, None)
@@ -2302,7 +2068,7 @@ async def has_perm(user_id: int | str | None, perm: str) -> bool:
 
 
 # ============================================================================
-# 6. TELEGRAM RESILIENCE, AUCTION BROADCAST & NOTIFICATION HELPERS
+# 6. TELEGRAM HELPERS, AUCTION CHANNEL SYNC & NOTIFICATIONS
 # ============================================================================
 
 def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
@@ -2310,6 +2076,7 @@ def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
 
 
 def btn(label: str, data: str) -> InlineKeyboardButton:
+    """Create a vibrant inline callback button compatible across all Telegram clients."""
     return InlineKeyboardButton(label, callback_data=data)
 
 
@@ -2339,15 +2106,15 @@ async def safe_reply(
     text: str,
     markup: InlineKeyboardMarkup | None = None,
     *,
-    auto_delete: bool = False,
     reply_to_msg: bool = True,
 ) -> Message | None:
+    """Send a persistent HTML message (no auto-delete timers)."""
     msg = update.effective_message
     if msg is None:
         return None
     reply_id = msg.message_id if (reply_to_msg and update.callback_query is None) else None
     try:
-        sent = await with_retry(
+        return await with_retry(
             lambda: context.bot.send_message(
                 chat_id=msg.chat_id,
                 text=text,
@@ -2356,9 +2123,6 @@ async def safe_reply(
                 reply_to_message_id=reply_id,
             )
         )
-        if auto_delete:
-            rt().sessions.auto_delete.track(context.application, sent)
-        return sent
     except (BadRequest, Forbidden) as exc:
         rt().log.debug("safe_reply skipped: %s", exc)
         return None
@@ -2377,8 +2141,6 @@ async def safe_edit(
     text: str,
     markup: InlineKeyboardMarkup | None = None,
     toast: str = "Updated",
-    *,
-    touch_auto_delete: bool = False,
 ) -> None:
     query = update.callback_query
     if query is None:
@@ -2389,14 +2151,12 @@ async def safe_edit(
             await with_retry(lambda: query.edit_message_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=markup))
         else:
             await with_retry(lambda: query.edit_message_text(text=text, parse_mode=ParseMode.HTML, reply_markup=markup))
-        if touch_auto_delete:
-            rt().sessions.auto_delete.touch_query(context.application, update)
         await safe_answer(query, toast)
     except BadRequest as exc:
         low = str(exc).lower()
         if "message is not modified" in low:
             await safe_answer(query, "Already up to date.")
-        elif isinstance(msg, Message) and msg.photo and ("there is no caption" in low or "message to edit" in low):
+        elif isinstance(msg, Message) and msg.photo and ("no caption" in low or "message to edit" in low):
             await safe_reply(update, context, text, markup, reply_to_msg=False)
             await safe_answer(query, toast)
         else:
@@ -2425,17 +2185,13 @@ def format_auction_caption(auc: dict[str, Any], *, closed_reason: str | None = N
     """Original Prism-styled auction card caption."""
     status = str(auc["status"]).upper()
     if closed_reason == "sold" or (status == "CLOSED" and auc.get("highest_bidder_id")):
-        badge = "SOLD"
-        title = header("🏆", "Auction Closed · Sold")
+        badge, title = "SOLD", header("🏆", "Auction Closed · Sold")
     elif closed_reason == "cancelled" or status == "CANCELLED":
-        badge = "CANCELLED"
-        title = header("✕", "Auction Cancelled")
+        badge, title = "CANCELLED", header("✕", "Auction Cancelled")
     elif closed_reason == "unsold" or status == "CLOSED":
-        badge = "UNSOLD"
-        title = header("⌛", "Auction Closed · Unsold")
+        badge, title = "UNSOLD", header("⌛", "Auction Closed · Unsold")
     else:
-        badge = "LIVE"
-        title = header("🔨", "Live Card Auction")
+        badge, title = "LIVE", header("🔨", "Live Card Auction")
 
     bidder_line = "No bids yet"
     if auc.get("highest_bidder_id"):
@@ -2482,18 +2238,18 @@ def build_auction_markup(auc: dict[str, Any], *, show_back: bool = True, is_mana
         step_10 = max(next_min + 500, int(round(next_min * 1.10 / 100) * 100))
         step_25 = max(step_10 + 500, int(round(next_min * 1.25 / 100) * 100))
         rows.append([
-            btn(f"Bid ${fmt(next_min)}", f"auc_bid_{auc['id']}_{next_min}"),
-            btn(f"Bid ${fmt(step_10)}", f"auc_bid_{auc['id']}_{step_10}"),
+            btn(f"🟢 Bid ${fmt(next_min)}", f"auc_bid_{auc['id']}_{next_min}"),
+            btn(f"🔵 Bid ${fmt(step_10)}", f"auc_bid_{auc['id']}_{step_10}"),
         ])
         rows.append([
-            btn(f"Jump ${fmt(step_25)}", f"auc_bid_{auc['id']}_{step_25}"),
-            btn("Custom Bid", f"auc_cust_{auc['id']}"),
+            btn(f"🟣 Jump ${fmt(step_25)}", f"auc_bid_{auc['id']}_{step_25}"),
+            btn("🟡 Custom Bid", f"auc_cust_{auc['id']}"),
         ])
         rows.append([btn("↻ Refresh Lot", f"auc_view_{auc['id']}")])
         if is_manager:
             rows.append([
-                btn("✓ Close & Award", f"auc_close_{auc['id']}"),
-                btn("✕ Cancel Lot", f"auc_cancel_{auc['id']}"),
+                btn("🟢 Close & Award", f"auc_close_{auc['id']}"),
+                btn("🔴 Cancel Lot", f"auc_cancel_{auc['id']}"),
             ])
     if show_back:
         rows.append([btn("‹ Auctions", "act_auction"), btn("⌂ Menu", "act_home")])
@@ -2501,7 +2257,7 @@ def build_auction_markup(auc: dict[str, Any], *, show_back: bool = True, is_mana
 
 
 async def publish_auction_to_channel(bot: Any, auc: dict[str, Any]) -> tuple[bool, str]:
-    """Post a newly published auction card to AUCTION_CHAT_ID (group or channel)."""
+    """Auto-post published card auction with photo & live bid buttons to AUCTION_CHAT_ID."""
     target_chat = await rt().db.get_auction_chat_id()
     if not target_chat:
         return False, "No AUCTION_CHAT_ID configured"
@@ -2527,7 +2283,7 @@ async def publish_auction_to_channel(bot: Any, auc: dict[str, Any]) -> tuple[boo
 
 
 async def sync_auction_channel_message(bot: Any, auc: dict[str, Any], *, closed_reason: str | None = None) -> None:
-    """Update the live AUCTION_CHAT_ID post whenever a bid arrives or the lot closes."""
+    """Edit the saved AUCTION_CHAT_ID message live on every bid, close, or cancel."""
     if not auc.get("channel_chat_id") or not auc.get("channel_msg_id"):
         return
     caption = format_auction_caption(auc, closed_reason=closed_reason)
@@ -2547,7 +2303,6 @@ async def sync_auction_channel_message(bot: Any, auc: dict[str, Any], *, closed_
 
 
 async def notify_opt_in_users(bot: Any, text: str, markup: InlineKeyboardMarkup | None = None, *, exclude_id: str | None = None) -> int:
-    """Send non-blocking DM alerts to opted-in players (respecting global notify toggle)."""
     if not await rt().db.get_notify_enabled():
         return 0
     ids = await rt().db.get_opt_in_user_ids(exclude_id=exclude_id, limit=250)
@@ -2560,7 +2315,6 @@ async def notify_opt_in_users(bot: Any, text: str, markup: InlineKeyboardMarkup 
 
 
 async def finalize_auction(bot: Any, auction_id: int, *, cancel: bool = False) -> tuple[str, dict[str, Any] | None]:
-    """Close or cancel an auction, update AUCTION_CHAT_ID, and notify the winner."""
     status, auc = await rt().db.close_auction(auction_id, cancel=cancel)
     if not auc or status == "not_open":
         return status, auc
@@ -2573,7 +2327,7 @@ async def finalize_auction(bot: Any, auction_id: int, *, cancel: bool = False) -
             f"You won <b>{esc(auc['card_name'])}</b> <code>[{esc(auc['card_id'])}]</code>!\n"
             f"├─ Rarity · {format_card_rarity(auc['card_rarity'])}\n"
             f"└─ Price  · <code>${fmt(auc['current_bid'])}</code>\n"
-            f"<i>The card is now stored inside your /cards collection.</i>",
+            f"<i>Saved directly into your /cards collection.</i>",
             kb([[btn("🃏 View My Cards", "act_cards_ALL_0")]]),
         )
     elif status == "cancelled" and auc.get("highest_bidder_id"):
@@ -2597,7 +2351,7 @@ async def cleanup_expired_duels(app: Application) -> None:
                 await app.bot.edit_message_text(
                     chat_id=duel["chatId"],
                     message_id=duel["msgId"],
-                    text=f"{header('⌛', 'Duel Expired')}\n{MID_BAR}\n<i>{esc(trim_name(duel['p2Name'], 16))} did not respond in time. Balances are safe.</i>",
+                    text=f"{header('⌛', 'Attack Expired')}\n{MID_BAR}\n<i>{esc(trim_name(duel['p2Name'], 16))} did not respond in time. Balances are safe.</i>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception:
@@ -2610,7 +2364,7 @@ async def cleanup_expired_duels(app: Application) -> None:
                 await app.bot.edit_message_text(
                     chat_id=duel["chatId"],
                     message_id=duel["msgId"],
-                    text=f"{header('⌛', 'Duel Timed Out')}\n{MID_BAR}\n<i>Both 25% stakes have been refunded due to inactivity.</i>",
+                    text=f"{header('⌛', 'Attack Timed Out')}\n{MID_BAR}\n<i>Both 25% stakes were refunded due to inactivity.</i>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception:
@@ -2624,7 +2378,6 @@ async def cleanup_expired_transfers(app: Application) -> None:
             txn["status"] = "expired"
             rt().sessions.active_transfers.pop(txn_id, None)
             if txn.get("chatId") and txn.get("msgId"):
-                rt().sessions.auto_delete.clear(txn["chatId"], txn["msgId"])
                 try:
                     await app.bot.edit_message_text(
                         chat_id=txn["chatId"],
@@ -2632,7 +2385,6 @@ async def cleanup_expired_transfers(app: Application) -> None:
                         text=f"{header('⌛', 'Transfer Expired')}\n{MID_BAR}\n<i>Ticket <code>#{txn['id']}</code> expired after 2 minutes. Nothing was charged.</i>",
                         parse_mode=ParseMode.HTML,
                     )
-                    rt().sessions.auto_delete.schedule(app, txn["chatId"], txn["msgId"])
                 except Exception:
                     pass
 
@@ -2642,63 +2394,68 @@ async def cleanup_expired_transfers(app: Application) -> None:
 # ============================================================================
 
 async def build_home_view(user: dict[str, Any], bot_username: str | None) -> tuple[str, InlineKeyboardMarkup]:
+    """Main /start dashboard — NO quests, NO forced photo, Guild button included."""
     snap = await rt().db.get_rank_snapshot(user["telegram_id"])
     lv = get_level_info(snap["xp"])
     open_cnt = len(await rt().db.get_open_auctions(limit=20))
+    guild_lbl = f"{snap['guild_emoji']} {snap['guild_name']}" if snap.get("guild_name") else "None"
     text = (
         f"{header('⬡', 'Aniverse Arena')}\n{TOP_BAR}\n"
         f"Welcome back, <b>{esc(snap['name'])}</b>.\n"
         f"├─ Level   · Lv.{lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
         f"├─ Balance · <code>${fmt(snap['balance'])}</code>  ·  Rank #{snap['global_pos']}\n"
+        f"├─ Guild   · {esc(guild_lbl)}\n"
         f"├─ Cards   · <code>{snap['card_unique']}</code> unique ({snap['card_total']} total)\n"
         f"├─ Streak  · 🔥 <code>{snap['checkin_streak']}</code> day(s)\n"
         f"└─ Record  · {snap['wins']}W / {snap['losses']}L\n"
         f"{MID_BAR}\n"
-        "▸ <b>Quick Actions</b>\n"
-        "<code>/checkin</code> · <code>/bal</code> · <code>/quests</code> · <code>/cards</code>\n"
-        "<code>/auction</code> · <code>/store</code> · <code>/guild</code> · <code>/history</code>\n"
+        "▸ <b>Quick Commands</b>\n"
+        "<code>/checkin</code> · <code>/bal</code> · <code>/cards</code> · <code>/guild</code>\n"
+        "<code>/auction</code> · <code>/store</code> · <code>/history</code> · <code>/rank</code>\n"
         "<code>/dice</code> · <code>/jackpot</code> · <code>/quiz</code> · <code>/bid</code> · <code>/attack</code>"
     )
     rows: list[list[InlineKeyboardButton]] = [
-        [btn("👤 Profile", "act_rank"), btn("🃏 My Cards", "act_cards_ALL_0")],
-        [btn("🎁 Check-in", "act_checkin"), btn("📜 Quests", "act_quests")],
-        [btn(f"🔨 Auctions ({open_cnt})", "act_auction"), btn("🛍️ Store", "act_store")],
+        [btn("🔵 Profile", "act_rank"), btn("🟣 My Cards", "act_cards_ALL_0")],
+        [btn("🟢 Check-in", "act_checkin"), btn("🛡️ Guild", "act_guild")],
+        [btn(f"🟠 Auctions ({open_cnt})", "act_auction"), btn("🛍️ Store", "act_store")],
         [btn("💰 Wallet", "act_bal"), btn("🏆 Rankings", "act_lb")],
         [btn("📖 Guide", "act_guide"), btn(f"🔔 Alerts: {'ON' if snap['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
     ]
     if await has_perm(user["telegram_id"], "auction") or rt().settings.is_owner(user["telegram_id"]):
-        rows.append([btn("⚙️ Admin & Staff Panel", "adm_home")])
+        rows.append([btn("⚙️ Admin Panel", "adm_home")])
     if bot_username:
-        rows.append([
-            InlineKeyboardButton("🛡️ Guild DM", url=f"https://t.me/{bot_username}?start=guild"),
-            InlineKeyboardButton("+ Add to Group", url=f"https://t.me/{bot_username}?startgroup=true"),
-        ])
+        rows.append([InlineKeyboardButton("+ Add to Group", url=f"https://t.me/{bot_username}?startgroup=true")])
     return text, kb(rows)
 
 
 async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Profile card with exact requested field order & NO XP boost/charms."""
     u = await rt().db.get_rank_snapshot(tid)
     lv = get_level_info(u["xp"])
     uname = f"@{esc(u['username'])}" if u.get("username") else "Not set"
-    xp_boost = "Active (2×)" if float(u.get("xp_boost_until") or 0) > time.time() else "Off"
+    t_rank = f"Rank #{u['today_rank']}" if u["today_rank"] else "Unranked"
+    w_rank = f"Rank #{u['weekly_rank']}" if u["weekly_rank"] else "Unranked"
+    guild_val = f"{u['guild_emoji']} {esc(u['guild_name'])} ({u['guild_role'].title()})" if u.get("guild_name") else "None"
+
     text = (
         f"{wrap_frame(u['name'], u.get('equipped_frame'))}\n{TOP_BAR}\n"
-        f"├─ ID      · <code>{u['telegram_id']}</code>  ·  {uname}\n"
-        f"├─ Title   · {esc(get_display_title(u.get('equipped_title')))}\n"
-        f"├─ Aura    · {esc(get_display_aura(u.get('equipped_aura')))}\n"
-        f"└─ Rank    · #{u['global_pos']} / {u['total_users']}\n{MID_BAR}\n"
-        f"├─ Balance · <code>${fmt(u['balance'])}</code>\n"
-        f"├─ Cards   · <code>{u['card_unique']}</code> unique · <code>{u['card_total']}</code> total\n"
-        f"├─ Streak  · 🔥 <code>{u['checkin_streak']}</code>d (Shields: {u['streak_shields']})\n"
-        f"├─ Mines   · {format_win_rate(u['bid_wins'], u['bid_losses'])}\n"
-        f"└─ Duels   · {format_win_rate(u['attack_wins'], u['attack_losses'])}\n{MID_BAR}\n"
+        f"├─ Username   · {uname}\n"
+        f"├─ Title      · {esc(get_display_title(u.get('equipped_title')))}\n"
+        f"├─ World Rank · #{u['global_pos']} / {u['total_users']}\n"
+        f"└─ Guild      · {guild_val}\n{MID_BAR}\n"
+        f"├─ Balance    · <code>${fmt(u['balance'])}</code>\n"
+        f"├─ Cards      · <code>{u['card_unique']}</code> unique · <code>{u['card_total']}</code> total\n"
+        f"├─ Streak     · 🔥 <code>{u['checkin_streak']}</code> day(s)\n"
+        f"├─ Mines      · {format_win_rate(u['bid_wins'], u['bid_losses'])}\n"
+        f"└─ Attack     · {format_win_rate(u['attack_wins'], u['attack_losses'])}\n{MID_BAR}\n"
         f"▸ Level <b>Lv.{lv['level']}</b> <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
         f"  {build_progress_bar(lv['currentXp'], lv['neededXp'])}\n"
-        f"▸ XP Boost · {xp_boost}  ·  Charms · {u['luck_boost_charges']}\n"
-        f"▸ Activity · Today <code>{u['today_msgs']}</code> msgs · Week <code>{u['weekly_msgs_cur']}</code>"
+        f"▸ Today · <code>{u['today_msgs']}</code> msgs ({t_rank})\n"
+        f"▸ Week  · <code>{u['weekly_msgs_cur']}</code> msgs ({w_rank})\n{MID_BAR}\n"
+        f"<i>Aniverse Arena · SQLite 3 Live Profile</i>"
     )
     markup = kb([
-        [btn(f"🃏 Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("📜 Ledger", "act_history")],
+        [btn(f"🟣 My Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("📜 Ledger", "act_history")],
         [btn("🛍️ Store", "act_store"), btn("↻ Refresh", f"ref_rank_{tid}")],
         back_row("act_home"),
     ])
@@ -2718,45 +2475,23 @@ async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"├─ Dice    · <code>{max(0, CONFIG['DICE_DAILY_LIMIT'] - u['daily_dice_used'])}/{CONFIG['DICE_DAILY_LIMIT']}</code>\n"
         f"├─ Jackpot · <code>{max(0, CONFIG['JACKPOT_DAILY_LIMIT'] - u['daily_jackpot_used'])}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>\n"
         f"├─ Quiz    · <code>{max(0, CONFIG['QUIZ_DAILY_LIMIT'] - u['daily_quiz_used'])}/{CONFIG['QUIZ_DAILY_LIMIT']}</code>\n"
-        f"└─ Duels   · <code>{max(0, CONFIG['ATTACK_DAILY_LIMIT'] - u['daily_attack_used'])}/{CONFIG['ATTACK_DAILY_LIMIT']}</code>"
+        f"└─ Attack  · <code>{max(0, CONFIG['ATTACK_DAILY_LIMIT'] - u['daily_attack_used'])}/{CONFIG['ATTACK_DAILY_LIMIT']}</code>"
     )
     return text, kb([
-        [btn("🎁 Check-in", "act_checkin"), btn("📜 History", "act_history")],
-        [btn("📜 Quests", "act_quests"), btn("↻ Refresh", "act_bal")],
+        [btn("🟢 Check-in", "act_checkin"), btn("📜 History", "act_history")],
+        [btn("🛡️ Guild", "act_guild"), btn("↻ Refresh", "act_bal")],
         back_row("act_home"),
     ])
 
 
 async def build_history_view(tid: str, name: str) -> tuple[str, InlineKeyboardMarkup]:
     rows = await rt().db.get_user_transactions(tid, limit=8)
-    if not rows:
-        body = "<i>No transactions recorded yet.</i>"
-    else:
-        body = "\n".join(
-            f"{LEDGER_ICONS.get(r['kind'], '•')} <code>{('+$' + fmt(r['amount'])) if r['amount'] >= 0 else ('-$' + fmt(abs(r['amount'])))}</code> · {esc(r['note'])}\n   <i>{r['txn_ref']} · {r['created_at']}</i>"
-            for r in rows
-        )
+    body = "<i>No transactions recorded yet.</i>" if not rows else "\n".join(
+        f"{LEDGER_ICONS.get(r['kind'], '•')} <code>{('+$' + fmt(r['amount'])) if r['amount'] >= 0 else ('-$' + fmt(abs(r['amount'])))}</code> · {esc(r['note'])}\n   <i>{r['txn_ref']} · {r['created_at']}</i>"
+        for r in rows
+    )
     text = f"{header('📜', 'Transaction Ledger')}\n{TOP_BAR}\n<i>{esc(trim_name(name, 16))} · Last 8 SQLite entries</i>\n{MID_BAR}\n{body}"
     return text, kb([[btn("💰 Wallet", "act_bal"), btn("↻ Refresh", "act_history")], back_row("act_home")])
-
-
-async def build_quests_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
-    quests = await rt().db.get_quests(tid)
-    lines: list[str] = []
-    rows: list[list[InlineKeyboardButton]] = []
-    for q in quests:
-        done = int(q["progress"]) >= int(q["target"])
-        state = "✅ Claimed" if q["claimed"] else ("🎁 Ready" if done else f"{q['progress']}/{q['target']}")
-        lines.append(
-            f"▸ <b>{esc(q['title'])}</b> — <code>{state}</code>\n"
-            f"   <i>{esc(q['desc'])}</i> · +${fmt(q['reward_coins'])} · +{q['reward_xp']} XP"
-        )
-        if done and not q["claimed"]:
-            rows.append([btn(f"🎁 Claim: {q['title']} (+${fmt(q['reward_coins'])})", f"qst_claim_{q['quest_key']}")])
-    rows.append([btn("↻ Refresh", "act_quests")])
-    rows.append(back_row("act_home"))
-    text = f"{header('📜', 'Daily Quests')}\n{TOP_BAR}\n<i>Resets in {get_time_until_midnight_ist()} (12:00 AM IST)</i>\n{MID_BAR}\n" + "\n\n".join(lines)
-    return text, kb(rows)
 
 
 async def build_cards_view(target_id: str, owner_name: str, rarity: str = "ALL", page: int = 0, *, back_to: str = "act_home", cb_prefix: str = "act_cards") -> tuple[str, InlineKeyboardMarkup]:
@@ -2774,20 +2509,20 @@ async def build_cards_view(target_id: str, owner_name: str, rarity: str = "ALL",
         f"Collector · <b>{esc(trim_name(owner_name, 16))}</b>\n"
         f"Filter · <b>{esc(rarity)}</b>  ·  Unique <code>{data['total_unique']}</code>  ·  Total <code>{data['total_qty']}</code>\n"
         f"{MID_BAR}\n{body}\n{MID_BAR}\n"
-        f"<i>Page {data['page'] + 1}/{data['total_pages']} · Tap /cardinfo &lt;ID&gt; for full artwork</i>"
+        f"<i>Page {data['page'] + 1}/{data['total_pages']} · Tap View buttons or /cardinfo &lt;ID&gt;</i>"
     )
-    filters_row1 = [btn(f"{'• ' if rarity == 'ALL' else ''}All", f"{cb_prefix}_ALL_0"),
-                    btn(f"{'• ' if rarity == 'Rare' else ''}Rare", f"{cb_prefix}_Rare_0"),
-                    btn(f"{'• ' if rarity == 'Epic' else ''}Epic", f"{cb_prefix}_Epic_0")]
-    filters_row2 = [btn(f"{'• ' if rarity == 'Legendary' else ''}Legend", f"{cb_prefix}_Legendary_0"),
-                    btn(f"{'• ' if rarity == 'Mythic' else ''}Mythic", f"{cb_prefix}_Mythic_0"),
-                    btn(f"{'• ' if rarity == 'Common' else ''}Common", f"{cb_prefix}_Common_0")]
-    rows: list[list[InlineKeyboardButton]] = [filters_row1, filters_row2]
+    rows: list[list[InlineKeyboardButton]] = [
+        [btn(f"{'• ' if rarity == 'ALL' else ''}All", f"{cb_prefix}_ALL_0"),
+         btn(f"{'• ' if rarity == 'Rare' else ''}🔵 Rare", f"{cb_prefix}_Rare_0"),
+         btn(f"{'• ' if rarity == 'Epic' else ''}🟣 Epic", f"{cb_prefix}_Epic_0")],
+        [btn(f"{'• ' if rarity == 'Legendary' else ''}🟠 Legend", f"{cb_prefix}_Legendary_0"),
+         btn(f"{'• ' if rarity == 'Mythic' else ''}🔴 Mythic", f"{cb_prefix}_Mythic_0"),
+         btn(f"{'• ' if rarity == 'Common' else ''}⚪ Common", f"{cb_prefix}_Common_0")],
+    ]
     if data["rows"]:
-        info_btns = [btn(f"View {r['card_id']}", f"cinfo_{r['card_id']}") for r in data["rows"][:3]]
-        rows.append(info_btns)
+        rows.append([btn(f"🔎 {r['card_id']}", f"cinfo_{r['card_id']}") for r in data["rows"][:3]])
         if len(data["rows"]) > 3:
-            rows.append([btn(f"View {r['card_id']}", f"cinfo_{r['card_id']}") for r in data["rows"][3:6]])
+            rows.append([btn(f"🔎 {r['card_id']}", f"cinfo_{r['card_id']}") for r in data["rows"][3:6]])
     if data["total_pages"] > 1:
         rows.append([
             btn("‹ Prev", f"{cb_prefix}_{rarity}_{(data['page'] - 1) % data['total_pages']}"),
@@ -2812,7 +2547,7 @@ def build_card_info_view(card: dict[str, Any], *, back_to: str = "act_cards_ALL_
     )
     rows: list[list[InlineKeyboardButton]] = []
     if auc:
-        rows.append([btn(f"🔨 Bid on Lot #{auc['id']}", f"auc_view_{auc['id']}")])
+        rows.append([btn(f"🟠 Bid on Lot #{auc['id']}", f"auc_view_{auc['id']}")])
     rows.append([btn("‹ Back to Cards", back_to), btn("⌂ Menu", "act_home")])
     return text, kb(rows)
 
@@ -2821,7 +2556,7 @@ async def build_auction_hub_view(user_id: str) -> tuple[str, InlineKeyboardMarku
     lots = await rt().db.get_open_auctions(limit=10)
     can_manage = await has_perm(user_id, "auction")
     if not lots:
-        body = "<i>No live card auctions right now. Opt in to /notify to receive instant alerts when a new drop goes live!</i>"
+        body = "<i>No live card auctions right now. Keep /notify ON for instant drop alerts!</i>"
     else:
         body = "\n\n".join(
             f"▸ Lot <code>#{l['id']}</code> · <b>{esc(l['card_name'])}</b> <code>[{esc(l['card_id'])}]</code>\n"
@@ -2829,18 +2564,19 @@ async def build_auction_hub_view(user_id: str) -> tuple[str, InlineKeyboardMarku
             f"<i>{format_duration_left(l['ends_at_ts'])}</i>"
             for l in lots
         )
-    text = f"{header('🔨', 'Auction Hall')}\n{TOP_BAR}\n{body}"
-    rows: list[list[InlineKeyboardButton]] = []
-    for l in lots[:6]:
-        rows.append([btn(f"Lot #{l['id']} · [{l['card_id']}] {trim_name(l['card_name'], 14)} · ${fmt(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")])
+    rows: list[list[InlineKeyboardButton]] = [
+        [btn(f"🟠 #{l['id']} [{l['card_id']}] {trim_name(l['card_name'], 13)} · ${fmt(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")]
+        for l in lots[:6]
+    ]
     if can_manage:
-        rows.append([btn("➕ Upload New Auction (4-Step)", "wiz_start")])
-    rows.append([btn("🃏 My Cards", "act_cards_ALL_0"), btn("↻ Refresh", "act_auction")])
+        rows.append([btn("🟢 Upload New Auction (4-Step)", "wiz_start")])
+    rows.append([btn("🟣 My Cards", "act_cards_ALL_0"), btn("↻ Refresh", "act_auction")])
     rows.append(back_row("act_home"))
-    return text, kb(rows)
+    return f"{header('🔨', 'Live Auction Hall')}\n{TOP_BAR}\n{body}", kb(rows)
 
 
 def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """6-Section Store: Titles, Frames, Auras, Artifacts, Passes, Mystery Crates."""
     inv = u.get("inventory", {})
     crate_cnt = sum(inv.get(cid, 0) for cid in ("K01", "K02", "K03"))
     text = (
@@ -2848,15 +2584,14 @@ def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
         f"├─ Balance · <code>${fmt(u['balance'])}</code>\n"
         f"├─ Title   · {esc(get_display_title(u.get('equipped_title')))}\n"
         f"├─ Aura    · {esc(get_display_aura(u.get('equipped_aura')))}\n"
-        f"└─ Crates  · <code>{crate_cnt}</code> unopened  ·  Shields: <code>{u['streak_shields']}</code>\n{MID_BAR}\n"
+        f"└─ Crates  · <code>{crate_cnt}</code> unopened\n{MID_BAR}\n"
         "<i>Choose a category to browse:</i>"
     )
     return text, kb([
-        [btn("👑 Titles (10)", "st_cat_titles"), btn("🖼️ Frames (5)", "st_cat_frames")],
+        [btn("👑 Titles (10)", "st_cat_titles"), btn("🖼️ Avatar Frames (5)", "st_cat_frames")],
         [btn("🌀 Auras (5)", "st_cat_auras"), btn("⚡ Artifacts (5)", "st_cat_artifacts")],
-        [btn("🎟️ Passes (4)", "st_cat_passes"), btn("🧪 Boosters (4)", "st_cat_boosters")],
-        [btn("🎁 Mystery Crates (3)", "st_cat_crates")],
-        [btn("👤 Profile", "act_rank"), btn("‹ Menu", "act_home")],
+        [btn("🎟️ Passes (4)", "st_cat_passes"), btn("🎁 Mystery Crates (3)", "st_cat_crates")],
+        [btn("🔵 Profile", "act_rank"), btn("‹ Menu", "act_home")],
     ])
 
 
@@ -2877,18 +2612,11 @@ def build_store_cat_view(cat_key: str, u: dict[str, Any]) -> tuple[str, InlineKe
         elif cat_key == "crates":
             cnt = inv.get(iid, 0)
             tag = f"x{cnt} | ${fmt(it['price'])}" if cnt > 0 else f"${fmt(it['price'])}"
-        elif cat_key == "boosters":
-            tag = f"${fmt(it['price'])}"
         else:
             tag = "OWNED" if inv.get(iid, 0) > 0 else f"${fmt(it['price'])}"
         rows.append([btn(f"{it['emoji']} {it['name']} — {tag}", f"st_itm_{cat_key}_{iid}")])
     rows.append([btn("‹ Store", "st_home"), btn("↻ Refresh", f"st_cat_{cat_key}")])
-    return (
-        f"{header(cat['icon'], cat['title'])}\n{TOP_BAR}\n"
-        f"Balance · <code>${fmt(u['balance'])}</code>\n"
-        f"<i>{esc(cat['subtitle'])}</i>",
-        kb(rows),
-    )
+    return f"{header(cat['icon'], cat['title'])}\n{TOP_BAR}\nBalance · <code>${fmt(u['balance'])}</code>\n<i>{esc(cat['subtitle'])}</i>", kb(rows)
 
 
 def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
@@ -2905,13 +2633,7 @@ def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tupl
         or (cat_key == "frames" and u.get("equipped_frame") == item_id)
         or (cat_key == "auras" and u.get("equipped_aura") == item_id)
     )
-    if cat_key == "crates":
-        status = f"Owned: {qty} unopened" if qty > 0 else "Ready to purchase"
-    elif cat_key == "boosters":
-        status = "Repeatable Perk"
-    else:
-        status = "Equipped" if equipped else ("Owned" if owned else "Locked")
-
+    status = f"Owned: {qty} unopened" if cat_key == "crates" else ("Equipped" if equipped else ("Owned" if owned else "Locked"))
     text = (
         f"{header(item['emoji'], item['name'])}\n{TOP_BAR}\n"
         f"├─ Tier    · <code>{esc(item['tier'])}</code>\n"
@@ -2923,43 +2645,56 @@ def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tupl
     rows: list[list[InlineKeyboardButton]] = []
     if cat_key == "crates":
         if qty > 0:
-            rows.append([btn(f"🎲 Open Crate ({qty} left)", f"st_open_{item_id}")])
-        rows.append([btn(f"💳 Buy 1 · ${fmt(item['price'])}", f"st_buy_crates_{item_id}")])
-    elif cat_key == "boosters":
-        rows.append([btn(f"💳 Buy & Activate · ${fmt(item['price'])}", f"st_buy_boosters_{item_id}")])
+            rows.append([btn(f"🟣 Open Crate ({qty} left)", f"st_open_{item_id}")])
+        rows.append([btn(f"🟢 Buy 1 · ${fmt(item['price'])}", f"st_buy_crates_{item_id}")])
     elif is_equippable and owned and not equipped:
         rows.append([btn("⚡ Equip Now", f"st_eq_{cat_key}_{item_id}")])
     elif not owned:
-        rows.append([btn(f"💳 Purchase · ${fmt(item['price'])}", f"st_buy_{cat_key}_{item_id}")])
+        rows.append([btn(f"🟢 Purchase · ${fmt(item['price'])}", f"st_buy_{cat_key}_{item_id}")])
     rows.append([btn(f"‹ {cat['title']}", f"st_cat_{cat_key}"), btn("‹ Store", "st_home")])
     return text, kb(rows)
 
 
 async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[str, InlineKeyboardMarkup]:
-    page = page_num if page_num in (1, 2, 3) else 1
+    """4-page Leaderboard: Rich, Guilds, Level, and Top 3 By Title."""
+    page = page_num if page_num in (1, 2, 3, 4) else 1
     data = await rt().db.get_leaderboard(page, caller_id)
+    prev_p = 4 if page == 1 else page - 1
+    next_p = 1 if page == 4 else page + 1
     markup = kb([
         [
             btn(f"{'• ' if page == 1 else ''}💰 Rich", "lb_p_1"),
             btn(f"{'• ' if page == 2 else ''}🛡️ Guilds", "lb_p_2"),
             btn(f"{'• ' if page == 3 else ''}⚡ Level", "lb_p_3"),
+            btn(f"{'• ' if page == 4 else ''}👑 Titles", "lb_p_4"),
         ],
-        [btn("‹ Prev", f"lb_p_{3 if page == 1 else page - 1}"), btn(f"{page}/3", f"lb_p_{page}"), btn("Next ›", f"lb_p_{1 if page == 3 else page + 1}")],
+        [btn("‹ Prev", f"lb_p_{prev_p}"), btn(f"Page {page}/4", f"lb_p_{page}"), btn("Next ›", f"lb_p_{next_p}")],
         back_row("act_home"),
     ])
     ts = get_timestamp_ist()
     if page == 1:
         lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 16))}</b> · <code>${fmt(r['balance'])}</code>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
-        text = f"{header('💰', 'Richest Players')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>${fmt(data['my_val'])}</code>)\nVault · <code>${fmt(data['vault'])}</code>\n<i>{ts}</i>"
+        text = f"{header('💰', 'Richest Players · 1/4')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>${fmt(data['my_val'])}</code>)\nVault · <code>${fmt(data['vault'])}</code>\n<i>{ts}</i>"
     elif page == 2:
         lines = [
             f"{rank_badge(i)} {r['emoji']} <b>{esc(trim_name(r['name'], 14))}</b> <i>({find_guild_title(r['guild_title_id'])['name']})</i>\n   {r['member_count']}/{CONFIG['GUILD_MAX_MEMBERS']} members · <code>${fmt(r['combined_balance'])}</code>"
             for i, r in enumerate(data["rows"])
         ] or ["<i>No guilds founded yet.</i>"]
-        text = f"{header('🛡️', 'Top Guilds')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
-    else:
+        text = f"{header('🛡️', 'Top Guilds · 2/4')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
+    elif page == 3:
         lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 14))}</b> · <b>Lv.{get_level_info(r['xp'])['level']}</b> <i>({fmt(r['xp'])} XP)</i>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
-        text = f"{header('⚡', 'Level Leaders')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{fmt(data['my_val'])} XP</code>)\n<i>{ts}</i>"
+        text = f"{header('⚡', 'Level Leaders · 3/4')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{fmt(data['my_val'])} XP</code>)\n<i>{ts}</i>"
+    else:
+        blocks: list[str] = []
+        for sec in data["sections"]:
+            t = sec["title"]
+            holders = sec["holders"]
+            if not holders:
+                h_lines = ["  <i>No title holders yet.</i>"]
+            else:
+                h_lines = [f"  {rank_badge(i)} <b>{esc(trim_name(h['name'], 15))}</b> · <code>${fmt(h['balance'])}</code>" for i, h in enumerate(holders)]
+            blocks.append(f"⬡ {t['emoji']} <b>{esc(t['name'])}</b>\n" + "\n".join(h_lines))
+        text = f"{header('👑', 'Top 3 By Title · 4/4')}\n{TOP_BAR}\n" + f"\n{MID_BAR}\n".join(blocks) + f"\n{MID_BAR}\n<i>Vault · ${fmt(data['vault'])}  ·  {ts}</i>"
     return text, markup
 
 
@@ -2976,9 +2711,8 @@ def build_guide_view(page_num: int = 1) -> tuple[str, InlineKeyboardMarkup]:
             f"{header('📖', 'Guide · Quick Start')}\n{TOP_BAR}\n"
             "▸ <code>/checkin</code> (<code>/daily</code>) — $1,000 + streak bonus (+$100/day)\n"
             "▸ <code>/bal</code> — balance, streak & daily quotas\n"
-            "▸ <code>/quests</code> — complete daily milestones for bonus cash\n"
             "▸ <code>/history</code> — inspect your verified SQLite ledger\n"
-            "▸ <code>/notify</code> — toggle live auction & event alerts"
+            "▸ <code>/notify</code> — toggle live auction DM alerts"
         ),
         2: (
             f"{header('🎲', 'Guide · Arena Games')}\n{TOP_BAR}\n"
@@ -2986,21 +2720,21 @@ def build_guide_view(page_num: int = 1) -> tuple[str, InlineKeyboardMarkup]:
             f"▸ <code>/jackpot</code> — 3/3 = $50k · 2/3 = $20k ({CONFIG['JACKPOT_DAILY_LIMIT']}/day)\n"
             f"▸ <code>/quiz [easy|medium|hard] [bet]</code> — 2x / 3x / 4x\n"
             f"▸ <code>/bid [bet] [easy|medium|hard]</code> — 3×3 Mines ($1k–$100k)\n"
-            "▸ <code>/attack @user</code> — 5-round PvP duel, winner steals 25%"
+            "▸ <code>/attack @user</code> — 5-round attack, winner steals 25%"
         ),
         3: (
             f"{header('🃏', 'Guide · Cards & Auctions')}\n{TOP_BAR}\n"
             "▸ <code>/cards</code> (<code>/mycards</code>) — filter & browse your collection\n"
-            "▸ <code>/cardinfo A1</code> — card specs, supply & live auction\n"
+            "▸ <code>/cardinfo A1</code> — card specs, supply & artwork\n"
             "▸ <code>/auction</code> — browse & bid on active lots with escrow\n"
             "▸ <code>/bidcard &lt;lot&gt; &lt;amount&gt;</code> — quick manual bid\n"
             "▸ <code>/store</code> — open Mystery Crates for exclusive drops\n"
             "▸ <code>/trade</code> — player card trading (Coming Soon)"
         ),
         4: (
-            f"{header('🛡️', 'Guide · Guilds & Transfers')}\n{TOP_BAR}\n"
+            f"{header('🛡️', 'Guide · Guilds & Rules')}\n{TOP_BAR}\n"
             f"▸ <code>/transfer @user [amount]</code> — 5% tax to global vault\n"
-            f"▸ <code>/guild create Name</code> — ${fmt(CONFIG['GUILD_CREATE_COST'])}, up to {CONFIG['GUILD_MAX_MEMBERS']} members\n"
+            f"▸ <code>/guild create Name</code> — ${fmt(CONFIG['GUILD_CREATE_COST'])}, max {CONFIG['GUILD_MAX_MEMBERS']} members\n"
             "▸ Manage roles, invites & guild titles inside bot DM\n"
             "▸ Daily limits reset <b>12:00 AM IST</b> · Weekly: <b>Mon IST</b>"
         ),
@@ -3030,9 +2764,9 @@ def build_guild_panel_view(g: dict[str, Any], actor_id: str) -> tuple[str, Inlin
     )
     rows = [[btn("🏅 Guild Titles", f"gld_titles_{gid}")]]
     if actor_role == "leader":
-        rows.append([btn("⚙️ Manage Roles", f"gld_roles_{gid}_0"), btn("🗑️ Disband", f"gld_disband_{gid}")])
+        rows.append([btn("⚙️ Manage Roles", f"gld_roles_{gid}_0"), btn("🔴 Disband", f"gld_disband_{gid}")])
     else:
-        rows.append([btn("🚪 Leave Guild", f"gld_leave_{gid}")])
+        rows.append([btn("🔴 Leave Guild", f"gld_leave_{gid}")])
     rows.append([btn("↻ Refresh", f"gld_panel_{gid}"), btn("‹ Menu", "act_home")])
     return text, kb(rows)
 
@@ -3054,7 +2788,7 @@ def build_guild_titles_view(g: dict[str, Any], actor_id: str) -> tuple[str, Inli
                 elif t["id"] in owned:
                     pair.append(btn(f"Equip {t['emoji']} {t['name']}", f"gld_settitle_{g['id']}_{t['id']}"))
                 else:
-                    pair.append(btn(f"Buy {t['emoji']} ${fmt(t['price'])}", f"gld_buytitle_{g['id']}_{t['id']}"))
+                    pair.append(btn(f"🟢 Buy {t['emoji']} ${fmt(t['price'])}", f"gld_buytitle_{g['id']}_{t['id']}"))
             rows.append(pair)
     rows.append(back_row(f"gld_panel_{g['id']}", "‹ Back to Guild"))
     return f"{header('🏅', 'Guild Titles')}\n{TOP_BAR}\n" + "\n".join(lines), kb(rows)
@@ -3072,7 +2806,7 @@ def build_guild_roles_view(g: dict[str, Any], page: int = 0) -> tuple[str, Inlin
             rows.append([btn(f"👑 {short} (Leader)", "gld_noop")])
         else:
             rows.append([
-                btn(f"↓ Demote" if m["role"] == "vice" else "⚡ Vice", f"gld_vice_{g['id']}_{m['telegram_id']}_{p}"),
+                btn("↓ Demote" if m["role"] == "vice" else "⚡ Vice", f"gld_vice_{g['id']}_{m['telegram_id']}_{p}"),
                 btn(f"👑 {short}", f"gld_lead_{g['id']}_{m['telegram_id']}"),
                 btn("✕ Kick", f"gld_kick_{g['id']}_{m['telegram_id']}_{p}"),
             ])
@@ -3090,21 +2824,19 @@ def build_mine_board(game: dict[str, Any], reveal: bool = False) -> tuple[str, I
         f"Cleared · <code>{len(game['opened'])}/{game['safeTotal']}</code> gems\n"
         f"Stake · <code>${fmt(game['bet'])}</code>  ·  Mult · <b>{mult:.1f}×</b>  ·  Cashout · <b>${fmt(payout)}</b>"
     )
-    rows: list[list[InlineKeyboardButton]] = []
-    for r in range(3):
-        rows.append([
-            btn("💎" if (r * 3 + c) in game["opened"] else ("💥" if reveal and (r * 3 + c) in game["bombs"] else "⬜"), f"bid_c_{game['id']}_{r * 3 + c}")
-            for c in range(3)
-        ])
+    rows: list[list[InlineKeyboardButton]] = [
+        [btn("💎" if (r * 3 + c) in game["opened"] else ("💥" if reveal and (r * 3 + c) in game["bombs"] else "⬜"), f"bid_c_{game['id']}_{r * 3 + c}") for c in range(3)]
+        for r in range(3)
+    ]
     if not reveal:
-        rows.append([btn(f"💸 Cash Out · ${fmt(payout)}", f"bid_out_{game['id']}")])
+        rows.append([btn(f"🟢 Cash Out · ${fmt(payout)}", f"bid_out_{game['id']}")])
     return text, kb(rows)
 
 
 def build_attack_board(duel: dict[str, Any]) -> str:
     is_ot = duel["round"] > 5
     p1_s, p2_s = esc(trim_name(duel["p1Name"], 11)), esc(trim_name(duel["p2Name"], 11))
-    title = header("⚡", f"Overtime R{duel['round']}") if is_ot else header("⚔️", f"Duel Round {duel['round']}/5")
+    title = header("⚡", f"Overtime R{duel['round']}") if is_ot else header("⚔️", f"Attack Round {duel['round']}/5")
     hist = list(duel["history"])
     if duel["turn"] == 2 and duel["p1Roll"] is not None:
         hist.append(f"<code>R{duel['round']}</code> · <b>{duel['p1Roll']}</b> vs …")
@@ -3133,7 +2865,7 @@ async def build_admin_home_view(user_id: str) -> tuple[str, InlineKeyboardMarkup
     )
     rows: list[list[InlineKeyboardButton]] = []
     if is_owner or await has_perm(user_id, "auction"):
-        rows.append([btn("➕ Upload Auction Card", "wiz_start"), btn("🔨 Manage Lots", "adm_lots")])
+        rows.append([btn("🟢 Upload Auction Card", "wiz_start"), btn("🟠 Manage Lots", "adm_lots")])
     if is_owner:
         rows.append([btn("👮 Manage Admins & Perms", "adm_admins")])
         rows.append([btn("📢 Set Auction Chat ID", "adm_setchat"), btn(f"🔔 Alerts: {'ON' if notify_on else 'OFF'}", "adm_tognotify")])
@@ -3152,11 +2884,11 @@ async def build_admin_list_view() -> tuple[str, InlineKeyboardMarkup]:
     else:
         body = "\n".join(
             f"▸ <b>{esc(trim_name(a['name'], 14))}</b> <code>{a['telegram_id']}</code>\n"
-            f"   " + " · ".join(f"{'✅' if a[f'perm_{p}'] else '▫️'}{p}" for p in ADMIN_PERMS)
+            f"   " + " · ".join(f"{'🟢' if a[f'perm_{p}'] else '⚪'}{p}" for p in ADMIN_PERMS)
             for a in admins
         )
     rows = [[btn(f"Configure {trim_name(a['name'], 14)}", f"adm_edit_{a['telegram_id']}")] for a in admins[:10]]
-    rows.append([btn("➕ Add Admin (ID / @user)", "adm_addprompt")])
+    rows.append([btn("🟢 Add Admin (ID / @user)", "adm_addprompt")])
     rows.append(back_row("adm_home", "‹ Back to Admin"))
     return f"{header('👮', 'Bot Admins & Permissions')}\n{TOP_BAR}\n{body}", kb(rows)
 
@@ -3171,22 +2903,17 @@ def build_admin_detail_view(admin: dict[str, Any]) -> tuple[str, InlineKeyboardM
         "<i>Tap a permission below to toggle access live:</i>"
     )
     rows = [
-        [
-            btn(f"{'✅' if admin['perm_auction'] else '▫️'} auction", f"adm_perm_{tid}_auction"),
-            btn(f"{'✅' if admin['perm_gift'] else '▫️'} gift", f"adm_perm_{tid}_gift"),
-        ],
-        [
-            btn(f"{'✅' if admin['perm_notify'] else '▫️'} notify", f"adm_perm_{tid}_notify"),
-            btn(f"{'✅' if admin['perm_stats'] else '▫️'} stats", f"adm_perm_{tid}_stats"),
-        ],
-        [btn("🗑️ Remove Admin", f"adm_del_{tid}")],
+        [btn(f"{'🟢' if admin['perm_auction'] else '⚪'} auction", f"adm_perm_{tid}_auction"),
+         btn(f"{'🟢' if admin['perm_gift'] else '⚪'} gift", f"adm_perm_{tid}_gift")],
+        [btn(f"{'🟢' if admin['perm_notify'] else '⚪'} notify", f"adm_perm_{tid}_notify"),
+         btn(f"{'🟢' if admin['perm_stats'] else '⚪'} stats", f"adm_perm_{tid}_stats")],
+        [btn("🔴 Remove Admin", f"adm_del_{tid}")],
         back_row("adm_admins", "‹ Back to Admins"),
     ]
     return text, kb(rows)
 
 
 def build_wizard_step_view(wiz: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """Render Steps 1–4 and final Preview of the Auction Upload Wizard."""
     step = wiz["step"]
     if step == 1:
         text = (
@@ -3199,7 +2926,7 @@ def build_wizard_step_view(wiz: dict[str, Any]) -> tuple[str, InlineKeyboardMark
         text = (
             f"{header('📝', 'Auction Wizard · Step 2/4')}\n{TOP_BAR}\n"
             "Photo saved ✅\n\n"
-            "Now send the <b>card name</b> (optional anime/tag after <code>|</code>):\n"
+            "Now send the <b>card name</b> (optional anime/series after <code>|</code>):\n"
             "Example: <code>Crimson Ronin | Blade Saga</code>"
         )
         return text, kb([[btn("‹ Back", "wiz_back_1"), btn("✕ Cancel", "wiz_cancel")]])
@@ -3221,18 +2948,17 @@ def build_wizard_step_view(wiz: dict[str, Any]) -> tuple[str, InlineKeyboardMark
             f"├─ Rarity   · {format_card_rarity(rarity)}\n"
             f"├─ Start Bid· <code>${fmt(start_bid)}</code>\n"
             f"└─ Duration · <b>{DURATION_PRESETS[dur_key][0]}</b>\n{MID_BAR}\n"
-            "Tap a rarity & duration below, or type a custom starting bid (e.g. <code>25000</code>), then tap <b>Preview</b>."
+            "Select a rarity & duration below, or type a custom starting bid (e.g. <code>25000</code>), then tap <b>Preview</b>."
         )
         rows = [
             [btn(f"{'• ' if rarity == r else ''}{RARITY_SHORT[r]} {r}", f"wiz_rar_{r}") for r in AUCTION_RARITIES[:2]],
             [btn(f"{'• ' if rarity == r else ''}{RARITY_SHORT[r]} {r}", f"wiz_rar_{r}") for r in AUCTION_RARITIES[2:]],
             [btn(f"{'• ' if dur_key == k else ''}{DURATION_PRESETS[k][0]}", f"wiz_dur_{k}") for k in ("1h", "6h", "24h", "0")],
-            [btn("✓ Preview Lot", "wiz_preview")],
+            [btn("🔵 Preview Lot", "wiz_preview")],
             [btn("‹ Back", "wiz_back_3"), btn("✕ Cancel", "wiz_cancel")],
         ]
         return text, kb(rows)
 
-    # Preview step (step == 5)
     dur_label = DURATION_PRESETS[wiz.get("duration_key", "6h")][0]
     text = (
         f"{header('👁️', 'Auction Preview')}\n{MID_BAR}\n"
@@ -3241,99 +2967,97 @@ def build_wizard_step_view(wiz: dict[str, Any]) -> tuple[str, InlineKeyboardMark
         f"├─ Series    · {esc(wiz['anime'])}\n"
         f"├─ Start Bid · <code>${fmt(wiz['starting_bid'])}</code>\n"
         f"└─ Duration  · <b>{dur_label}</b>\n{MID_BAR}\n"
-        "<i>Publishing will store the card in SQLite, post it to AUCTION_CHAT_ID, and notify opted-in collectors.</i>"
+        "<i>Publishing stores the card in SQLite, auto-posts it to AUCTION_CHAT_ID, and notifies opted-in players.</i>"
     )
     return text, kb([
-        [btn("🚀 Publish Auction", "wiz_publish")],
+        [btn("🟢 Publish Auction", "wiz_publish")],
         [btn("‹ Back to Edit", "wiz_back_4"), btn("✕ Cancel", "wiz_cancel")],
     ])
 
 
 # ============================================================================
-# 8. COMMAND HANDLERS & INTERACTIVE MESSAGE ROUTER
+# 8. COMMAND HANDLERS & MESSAGE ROUTER
 # ============================================================================
 
-async def send_rank_card(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str) -> None:
-    text, markup = await build_rank_view(tid)
-    msg = update.effective_message
-    if msg is None:
+async def send_rank_card(update: Update, context: ContextTypes.DEFAULT_TYPE, target_tg: TgUser) -> None:
+    """Send profile card (uses photo if available, falls back cleanly to text)."""
+    await rt().db.get_user(target_tg)
+    text, markup = await build_rank_view(str(target_tg.id))
+    chat = update.effective_chat
+    if chat is None:
         return
-    reply_id = msg.message_id if update.callback_query is None else None
     try:
-        photos = await context.bot.get_user_profile_photos(int(tid), offset=0, limit=1)
-        if photos.total_count > 0 and photos.photos and photos.photos[0]:
-            sent = await with_retry(
+        photos = await context.bot.get_user_profile_photos(target_tg.id, limit=1)
+        if photos.total_count > 0 and photos.photos:
+            file_id = photos.photos[0][-1].file_id
+            msg = update.effective_message
+            reply_id = msg.message_id if (msg and chat.type != ChatType.PRIVATE) else None
+            await with_retry(
                 lambda: context.bot.send_photo(
-                    chat_id=msg.chat_id, photo=photos.photos[0][-1].file_id,
-                    caption=text, parse_mode=ParseMode.HTML, reply_markup=markup, reply_to_message_id=reply_id,
+                    chat_id=chat.id,
+                    photo=file_id,
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    reply_to_message_id=reply_id,
                 )
             )
-            rt().sessions.auto_delete.track(context.application, sent)
             return
     except Exception:
         pass
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup)
 
 
-async def send_card_info_msg(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_card_id: str, *, back_to: str = "act_cards_ALL_0") -> None:
-    card = await rt().db.get_card_info(raw_card_id)
+async def send_card_info_msg(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_card_id: str,
+    *,
+    back_to: str = "act_cards_ALL_0",
+) -> None:
+    """Send card details with artwork photo when stored in SQLite."""
+    cid = normalize_card_id(raw_card_id)
+    if not cid:
+        await safe_reply(update, context, "⚠️ Invalid Card ID. Example: <code>/cardinfo A1</code>", kb([back_row(back_to)]))
+        return
+    card = await rt().db.get_card_info(cid)
     if not card:
-        await safe_reply(update, context, f"✕ No card found with ID <code>{esc(raw_card_id)}</code>.", kb([back_row("act_cards_ALL_0", "‹ My Cards")]), auto_delete=True)
+        await safe_reply(update, context, f"⚠️ Card <code>{esc(cid)}</code> was not found in the catalog.", kb([back_row(back_to)]))
         return
     text, markup = build_card_info_view(card, back_to=back_to)
-    msg = update.effective_message
-    if card.get("photo_file_id") and msg is not None:
+    chat = update.effective_chat
+    if card.get("photo_file_id") and chat is not None:
         try:
             await with_retry(
                 lambda: context.bot.send_photo(
-                    chat_id=msg.chat_id, photo=card["photo_file_id"],
-                    caption=text, parse_mode=ParseMode.HTML, reply_markup=markup,
+                    chat_id=chat.id,
+                    photo=card["photo_file_id"],
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
                 )
             )
             return
         except Exception:
             pass
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Main /start dashboard — persistent text message (no forced photo, no quests)."""
     if not allow_cmd(update):
         return
     u = await rt().db.get_user(update.effective_user)
-    if context.args and context.args[0].lower() == "guild" and update.effective_chat.type == ChatType.PRIVATE:
-        g = await rt().db.get_guild(u["guild_id"])
-        if g:
-            text, markup = build_guild_panel_view(g, u["telegram_id"])
-            await safe_reply(update, context, text, markup, auto_delete=True)
-            return
-        await safe_reply(update, context, f"{header('🛡️', 'Guild Hall')}\n{TOP_BAR}\nCreate one with <code>/guild create Name</code> (<code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>).", kb([back_row("act_home")]), auto_delete=True)
-        return
     text, markup = await build_home_view(u, context.bot.username)
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup, reply_to_msg=False)
 
 
 async def cmd_rank(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_message or not update.effective_user:
+    if not allow_cmd(update):
         return
-    if not rt().sessions.command_limiter.allow(str(update.effective_user.id)):
-        return
-    reply = update.effective_message.reply_to_message
-    arg = (context.args[0] if context.args else "").strip()
-    target: dict[str, Any] | None = None
-    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID:
-        target = await rt().db.get_user(reply.from_user)
-    elif arg.startswith("@"):
-        target = await rt().db.find_user_by_username(arg)
-    elif arg.isdigit() and arg != ANON_GROUP_ID:
-        target = await rt().db.find_user_by_id(arg)
-    else:
-        if is_anonymous_group_actor(update.effective_user):
-            return
-        target = await rt().db.get_user(update.effective_user)
-    if not target:
-        await safe_reply(update, context, "✕ That player is not registered yet.", auto_delete=True)
-        return
-    await send_rank_card(update, context, target["telegram_id"])
+    msg = update.effective_message
+    target = msg.reply_to_message.from_user if (msg and msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot) else update.effective_user
+    await send_rank_card(update, context, target)
 
 
 async def cmd_bal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3341,7 +3065,7 @@ async def cmd_bal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     u = await rt().db.get_user(update.effective_user)
     text, markup = await build_wallet_view(u["telegram_id"])
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3349,25 +3073,34 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     u = await rt().db.get_user(update.effective_user)
     text, markup = await build_history_view(u["telegram_id"], u["name"])
-    await safe_reply(update, context, text, markup, auto_delete=True)
-
-
-async def cmd_quests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allow_cmd(update):
-        return
-    u = await rt().db.get_user(update.effective_user)
-    text, markup = await build_quests_view(u["telegram_id"])
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/cards & /mycards — view owned collectible cards with filter & pagination."""
     if not allow_cmd(update):
         return
-    u = await rt().db.get_user(update.effective_user)
-    arg = (context.args[0] if context.args else "ALL").strip().capitalize()
-    rarity = arg if arg in RARITY_ORDER else "ALL"
-    text, markup = await build_cards_view(u["telegram_id"], u["name"], rarity=rarity, page=0)
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    msg = update.effective_message
+    target_tg = (
+        msg.reply_to_message.from_user
+        if (msg and msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot)
+        else update.effective_user
+    )
+    target = await rt().db.get_user(target_tg)
+    rarity = "ALL"
+    if context.args:
+        cand = context.args[0].strip().capitalize()
+        if cand in RARITY_ORDER:
+            rarity = cand
+    text, markup = await build_cards_view(
+        target["telegram_id"],
+        target["name"],
+        rarity,
+        0,
+        back_to="act_home",
+        cb_prefix="act_cards" if target_tg.id == update.effective_user.id else f"rcards_{target['telegram_id']}",
+    )
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_cardinfo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3375,454 +3108,525 @@ async def cmd_cardinfo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     await rt().db.get_user(update.effective_user)
     if not context.args:
-        await safe_reply(update, context, "Usage: <code>/cardinfo &lt;CARD_ID&gt;</code>  (example: <code>/cardinfo E01</code>)", auto_delete=True)
+        await safe_reply(update, context, "ℹ️ Usage: <code>/cardinfo &lt;CARD_ID&gt;</code>\nExample: <code>/cardinfo A1</code>")
         return
     await send_card_info_msg(update, context, context.args[0])
 
 
 async def cmd_notify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Toggle auction DM drop alerts for this player."""
     if not allow_cmd(update):
         return
     u = await rt().db.get_user(update.effective_user)
-    enabled = await rt().db.toggle_user_notify(u["telegram_id"])
-    state = "enabled" if enabled else "paused"
+    new_state = await rt().db.toggle_user_notify(u["telegram_id"])
+    label = "ON" if new_state else "OFF"
     await safe_reply(
-        update, context,
-        f"{header('🔔', 'Auction Alerts')}\n{TOP_BAR}\nDM notifications for new auctions & updates are now <b>{state.upper()}</b>.",
-        kb([[btn(f"Toggle ({'ON' if enabled else 'OFF'})", "act_toggle_notify")], back_row("act_home")]),
-        auto_delete=True,
+        update,
+        context,
+        f"{header('🔔', 'Auction Alerts Updated')}\n{MID_BAR}\n"
+        f"Live auction DM notifications are now <b>{label}</b>.\n"
+        "<i>Make sure you have started this bot in DM to receive instant drop alerts.</i>",
+        kb([[btn("🔨 Open Auctions", "act_auction"), btn("‹ Menu", "act_home")]]),
     )
 
 
 async def cmd_auction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/auction — browse live auctions; /auction upload launches the 4-step wizard."""
     if not allow_cmd(update):
         return
     u = await rt().db.get_user(update.effective_user)
-    sub = (context.args[0] if context.args else "").lower()
-    if sub == "upload":
+    if context.args and context.args[0].lower() in ("upload", "new", "add", "create"):
         if not await has_perm(u["telegram_id"], "auction"):
-            await safe_reply(update, context, "✕ You do not have <code>auction</code> permission.", auto_delete=True)
+            await safe_reply(update, context, "🔒 You need the <code>auction</code> permission to publish card lots.")
             return
-        wiz = {"step": 1, "photo_file_id": None, "name": "", "anime": "Exclusive Drop", "card_id": "", "rarity": "Epic", "starting_bid": 10_000, "duration_key": "6h", "updated_at": time.monotonic()}
+        wiz: dict[str, Any] = {
+            "step": 1,
+            "photo_file_id": None,
+            "name": "",
+            "anime": "Exclusive Drop",
+            "card_id": "",
+            "rarity": "Epic",
+            "starting_bid": 10_000,
+            "duration_key": "6h",
+            "updated_at": time.monotonic(),
+        }
         rt().sessions.auction_wizards[u["telegram_id"]] = wiz
         text, markup = build_wizard_step_view(wiz)
         await safe_reply(update, context, text, markup)
         return
     text, markup = await build_auction_hub_view(u["telegram_id"])
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup)
 
 
-async def _execute_auction_bid_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, auction_id: int, amount: int) -> tuple[bool, str]:
-    tid = str(update.effective_user.id)
-    status, auc, meta = await rt().db.place_bid(auction_id, tid, amount)
+async def _execute_auction_bid_flow(
+    bot: Any,
+    bidder_id: str,
+    auction_id: int,
+    amount: int,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Run atomic SQLite bid escrow, outbid DM refund notice & channel live sync."""
+    status, auc, meta = await rt().db.place_bid(auction_id, bidder_id, amount)
     if status == "closed":
-        return False, "This auction has already ended."
+        return "closed", "This auction lot is no longer open.", None
     if status == "expired":
-        await finalize_auction(context.bot, auction_id)
-        return False, "Auction time ran out and it has now closed."
-    if status == "already_top":
-        return False, "You are already the highest bidder!"
+        await finalize_auction(bot, auction_id, cancel=False)
+        return "expired", "This auction just ended and has been finalized.", None
     if status == "too_low":
-        return False, f"Minimum valid bid is ${fmt(meta['min_bid'])}."
+        return "too_low", f"Minimum valid bid is ${fmt(meta.get('min_bid', amount))}.", auc
+    if status == "already_top":
+        return "already_top", "You are already the highest bidder on this lot.", auc
     if status == "low_balance":
-        return False, f"Insufficient balance (${fmt(meta['balance'])})."
-    if status == "ok" and auc:
-        await sync_auction_channel_message(context.bot, auc)
-        prev_id = meta.get("prev_bidder_id")
-        if prev_id and prev_id != tid:
-            await safe_dm(
-                context.bot,
-                prev_id,
-                f"{header('⚡', 'Outbid Alert')}\n{MID_BAR}\n"
-                f"Someone outbid you on Lot <code>#{auc['id']}</code> (<b>{esc(auc['card_name'])}</b>).\n"
-                f"├─ Refunded · <code>+${fmt(meta['prev_bid'])}</code>\n"
-                f"└─ New Bid  · <code>${fmt(auc['current_bid'])}</code>",
-                kb([[btn(f"🔨 Counter-Bid Lot #{auc['id']}", f"auc_view_{auc['id']}")]]),
-            )
-        return True, f"Bid placed: ${fmt(amount)}!"
-    return False, "Unable to place bid."
+        return "low_balance", f"Insufficient balance (${fmt(meta.get('balance', 0))} available).", auc
+
+    if auc is None:
+        return "error", "Could not refresh auction data.", None
+
+    prev_id = meta.get("prev_bidder_id")
+    prev_bid = int(meta.get("prev_bid") or 0)
+    if prev_id and prev_bid > 0 and prev_id != bidder_id:
+        await safe_dm(
+            bot,
+            prev_id,
+            f"{header('⚠️', 'Outbid Alert')}\n{MID_BAR}\n"
+            f"Someone outbid you on Lot <code>#{auc['id']}</code> (<b>{esc(auc['card_name'])}</b>)!\n"
+            f"├─ New Top Bid · <code>${fmt(amount)}</code>\n"
+            f"└─ Refunded    · <code>${fmt(prev_bid)}</code> returned to your wallet.",
+            kb([[btn(f"🟠 Bid Again · Lot #{auc['id']}", f"auc_view_{auc['id']}")]]),
+        )
+    await sync_auction_channel_message(bot, auc)
+    return "ok", f"Bid placed! You lead Lot #{auc['id']} with ${fmt(amount)}.", auc
 
 
 async def cmd_bidcard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/bidcard <lot_id> <amount> — fast command-line auction bidding."""
     if not allow_cmd(update):
         return
-    await rt().db.get_user(update.effective_user)
-    args = context.args or []
-    if len(args) != 2 or not args[0].isdigit():
-        await safe_reply(update, context, "Usage: <code>/bidcard &lt;lot_number&gt; &lt;amount&gt;</code>", auto_delete=True)
+    u = await rt().db.get_user(update.effective_user)
+    if len(context.args) < 2:
+        await safe_reply(update, context, "ℹ️ Usage: <code>/bidcard &lt;lot_id&gt; &lt;amount&gt;</code>\nExample: <code>/bidcard 1 15000</code>")
         return
-    amt = is_valid_int_amount(args[1])
-    if amt is None:
-        await safe_reply(update, context, "✕ Enter a valid whole-number bid amount.", auto_delete=True)
+    lot_id = is_valid_int_amount(context.args[0])
+    amount = is_valid_int_amount(context.args[1])
+    if lot_id is None or amount is None:
+        await safe_reply(update, context, "⚠️ Both Lot ID and bid amount must be positive whole numbers.")
         return
-    ok, msg_txt = await _execute_auction_bid_flow(update, context, int(args[0]), amt)
-    await safe_reply(update, context, f"{'✅' if ok else '✕'} {esc(msg_txt)}", kb([[btn("🔨 Open Auctions", "act_auction")]]), auto_delete=True)
+    status, msg_txt, auc = await _execute_auction_bid_flow(context.bot, u["telegram_id"], lot_id, amount)
+    if status == "ok" and auc:
+        await safe_reply(
+            update,
+            context,
+            format_auction_caption(auc),
+            build_auction_markup(auc, show_back=True, is_manager=await has_perm(u["telegram_id"], "auction")),
+        )
+    else:
+        await safe_reply(update, context, f"⚠️ {esc(msg_txt)}")
 
 
 async def cmd_leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not rt().sessions.command_limiter.allow(str(update.effective_user.id)):
+    """/leaderboard, /lb, /top — 4-page rankings incl. Top 3 By Title."""
+    if not allow_cmd(update):
         return
-    if not is_anonymous_group_actor(update.effective_user):
-        await rt().db.get_user(update.effective_user)
-    arg = (context.args[0] if context.args else "").lower()
-    page = 2 if arg in ("2", "guild", "guilds") else (3 if arg in ("3", "level", "xp") else 1)
-    text, markup = await build_leaderboard_view(page, str(update.effective_user.id))
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    u = await rt().db.get_user(update.effective_user)
+    page = 1
+    if context.args:
+        arg = context.args[0].lower()
+        mapping = {"1": 1, "rich": 1, "bal": 1, "2": 2, "guild": 2, "guilds": 2, "3": 3, "level": 3, "xp": 3, "4": 4, "title": 4, "titles": 4}
+        page = mapping.get(arg, 1)
+    text, markup = await build_leaderboard_view(page, u["telegram_id"])
+    await safe_reply(update, context, text, markup)
 
 
-async def _do_checkin(tg_user: TgUser) -> tuple[bool, str, InlineKeyboardMarkup, str]:
-    ok, u, reward, streak_bonus, shield_used = await rt().db.claim_checkin(tg_user)
-    next_in = get_time_until_midnight_ist()
-    lv = get_level_info(u["xp"])
+async def _do_checkin(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: bool = False) -> None:
+    ok, u, total_reward, streak_bonus = await rt().db.claim_checkin(update.effective_user)
     if not ok:
         text = (
-            f"{header('⏳', 'Already Claimed')}\n{TOP_BAR}\n"
+            f"{header('⏳', 'Already Checked In')}\n{TOP_BAR}\n"
             f"├─ Streak  · 🔥 <code>{u['checkin_streak']}</code> day(s)\n"
             f"├─ Balance · <code>${fmt(u['balance'])}</code>\n"
-            f"└─ Reset   · <code>{next_in}</code> (12:00 AM IST)"
+            f"└─ Reset   · <b>{get_time_until_midnight_ist()}</b> (12:00 AM IST)"
         )
-        return False, text, kb([[btn("💰 Wallet", "act_bal"), btn("📜 Quests", "act_quests")], back_row("act_home")]), next_in
-    shield_line = "\n🛡️ <i>A Streak Shield saved your streak!</i>" if shield_used else ""
+        markup = kb([[btn("💰 Wallet", "act_bal"), btn("🟣 My Cards", "act_cards_ALL_0")], back_row("act_home")])
+        if edit:
+            await safe_edit(update, context, text, markup, "Already claimed today!")
+        else:
+            await safe_reply(update, context, text, markup)
+        return
+
     text = (
-        f"{header('🎁', 'Daily Check-in')}\n{TOP_BAR}\n"
-        f"├─ Base    · <code>+${fmt(CONFIG['CHECKIN_REWARD'])}</code>\n"
-        f"├─ Streak  · 🔥 <code>{u['checkin_streak']}d</code> (<code>+${fmt(streak_bonus)}</code>)\n"
-        f"├─ Total   · <b>+${fmt(reward)}</b> &amp; XP\n"
-        f"└─ Balance · <code>${fmt(u['balance'])}</code> · Lv.{lv['level']}{shield_line}\n{MID_BAR}\n"
-        f"  {build_progress_bar(lv['currentXp'], lv['neededXp'])}\n"
-        f"<i>Next check-in available in {next_in}.</i>"
+        f"{header('🎁', 'Daily Check-in Claimed!')}\n{TOP_BAR}\n"
+        f"├─ Base Reward  · <code>+$1,000</code>\n"
+        f"├─ Streak Bonus · <code>+${fmt(streak_bonus)}</code>\n"
+        f"├─ Total Earned · <b>+${fmt(total_reward)}</b>\n"
+        f"├─ XP Gained    · <code>+{CONFIG['XP']['CHECKIN']} XP</code>\n"
+        f"├─ Active Streak· 🔥 <code>{u['checkin_streak']}</code> day(s)\n"
+        f"└─ New Balance  · <code>${fmt(u['balance'])}</code>"
     )
-    return True, text, kb([[btn("💰 Wallet", "act_bal"), btn("📜 Quests", "act_quests")], back_row("act_home")]), next_in
+    markup = kb([[btn("🔨 Auctions", "act_auction"), btn("🛍️ Store", "act_store")], back_row("act_home")])
+    if edit:
+        await safe_edit(update, context, text, markup, f"+${fmt(total_reward)} claimed!")
+    else:
+        await safe_reply(update, context, text, markup)
 
 
 async def cmd_checkin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allow_cmd(update):
         return
-    _, text, markup, _ = await _do_checkin(update.effective_user)
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await _do_checkin(update, context, edit=False)
 
 
 async def cmd_guide(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not rt().sessions.command_limiter.allow(str(update.effective_user.id)):
+    if not allow_cmd(update):
         return
-    arg = (context.args[0] if context.args else "").lower()
-    page = 2 if arg in ("2", "games") else (3 if arg in ("3", "cards", "auction") else (4 if arg in ("4", "guild", "rules") else 1))
-    text, markup = build_guide_view(page)
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await rt().db.get_user(update.effective_user)
+    text, markup = build_guide_view(1)
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_dice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allow_cmd(update):
         return
-    tid = str(update.effective_user.id)
-    lock_key = f"dice_{tid}"
-    if lock_key in rt().sessions.active_locks:
-        await safe_reply(update, context, "⏳ Wait for your current dice roll to finish.")
+    u = await rt().db.get_user(update.effective_user)
+    tid = u["telegram_id"]
+    if tid in rt().sessions.active_locks:
+        await safe_reply(update, context, "⏳ Wait for your current action to finish.")
         return
     amount = is_valid_int_amount(context.args[0]) if context.args else None
     if amount is None or amount < CONFIG["DICE_MIN_BET"]:
-        await safe_reply(update, context, f"{header('🎲', 'Dice Multiplier')}\n{TOP_BAR}\nUsage: <code>/dice 1000</code> · Minimum: <code>${fmt(CONFIG['DICE_MIN_BET'])}</code>")
+        await safe_reply(update, context, f"ℹ️ Usage: <code>/dice &lt;amount&gt;</code> (min <code>${fmt(CONFIG['DICE_MIN_BET'])}</code>)")
         return
-    await rt().db.get_user(update.effective_user)
-    status, u = await rt().db.try_start_dice(tid, amount)
+    status, cur = await rt().db.try_start_dice(tid, amount)
     if status == "limit":
-        await safe_reply(update, context, f"🚫 Daily dice limit reached (0/{CONFIG['DICE_DAILY_LIMIT']}). Resets in <code>{get_time_until_midnight_ist()}</code>.")
+        await safe_reply(update, context, f"⏳ Daily dice limit reached ({CONFIG['DICE_DAILY_LIMIT']}/{CONFIG['DICE_DAILY_LIMIT']}). Resets in {get_time_until_midnight_ist()}.")
         return
     if status == "balance":
-        await safe_reply(update, context, f"✕ Insufficient balance. Current: <code>${fmt(u['balance'])}</code>")
+        await safe_reply(update, context, f"⚠️ Insufficient balance (<code>${fmt(cur['balance'])}</code> available).")
         return
-    rt().sessions.active_locks.add(lock_key)
+
+    rt().sessions.active_locks.add(tid)
     try:
-        dice_msg = await context.bot.send_dice(chat_id=update.effective_chat.id, reply_to_message_id=update.effective_message.message_id)
-        rolled = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
-        await asyncio.sleep(3.0)
-        final, charm = await rt().db.settle_dice(tid, amount, rolled)
-        left = max(0, CONFIG["DICE_DAILY_LIMIT"] - final["daily_dice_used"])
-        charm_txt = f"\n🍀 Fortune Charm bonus: <code>+${fmt(charm)}</code>" if charm else ""
-        await safe_reply(
-            update, context,
-            f"{header('🎲', f'Dice Result · {rolled}x')}\n{MID_BAR}\n"
-            f"Bet <code>${fmt(amount)}</code> → Payout <code>${fmt(amount * rolled)}</code>{charm_txt}\n"
-            f"Balance <code>${fmt(final['balance'])}</code> · Left <code>{left}/{CONFIG['DICE_DAILY_LIMIT']}</code>",
+        dice_msg = await with_retry(lambda: context.bot.send_dice(chat_id=update.effective_chat.id, emoji="🎲"))
+        rolled = int(dice_msg.dice.value) if dice_msg and dice_msg.dice else random.randint(1, 6)
+        await asyncio.sleep(3.2)
+        updated = await rt().db.settle_dice(tid, amount, rolled)
+        payout = amount * rolled
+        profit = payout - amount
+        outcome = f"<b>WIN +{fmt(profit)}</b>" if profit > 0 else "<b>BREAK EVEN</b>"
+        text = (
+            f"{header('🎲', f'Dice Result · {rolled}×')}\n{TOP_BAR}\n"
+            f"├─ Rolled  · <b>{rolled}</b>  →  {outcome}\n"
+            f"├─ Stake   · <code>${fmt(amount)}</code>\n"
+            f"├─ Payout  · <code>${fmt(payout)}</code>\n"
+            f"├─ Left    · <code>{max(0, CONFIG['DICE_DAILY_LIMIT'] - updated['daily_dice_used'])}/{CONFIG['DICE_DAILY_LIMIT']}</code> today\n"
+            f"└─ Balance · <code>${fmt(updated['balance'])}</code>"
         )
-    except Exception as exc:
+        await safe_reply(update, context, text, kb([[btn("💰 Wallet", "act_bal"), btn("‹ Menu", "act_home")]]))
+    except Exception:
         await rt().db.refund_dice(tid, amount)
-        rt().log.exception("Dice error: %s", exc)
+        raise
     finally:
-        rt().sessions.active_locks.discard(lock_key)
+        rt().sessions.active_locks.discard(tid)
 
 
-async def run_jackpot_spin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    tg_user = update.effective_user
-    if not tg_user or is_anonymous_group_actor(tg_user):
+async def run_jackpot_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: bool = False) -> None:
+    u = await rt().db.get_user(update.effective_user)
+    tid = u["telegram_id"]
+    if tid in rt().sessions.active_locks:
+        if edit and update.callback_query:
+            await safe_answer(update.callback_query, "Spin already in progress!")
         return
-    tid = str(tg_user.id)
-    lock_key = f"jp_{tid}"
-    query = update.callback_query
-    if lock_key in rt().sessions.active_locks:
-        if query:
-            await safe_answer(query, "Spin already in progress!", show_alert=True)
-        return
-    await rt().db.get_user(tg_user)
-    ok, locked = await rt().db.try_start_jackpot(tid)
+    ok, cur = await rt().db.try_start_jackpot(tid)
     if not ok:
-        msg = f"Daily jackpot limit reached! Resets in {get_time_until_midnight_ist()}."
-        if query:
-            await safe_answer(query, msg, show_alert=True)
-        await safe_reply(update, context, f"🚫 {msg}")
-        return
-    if query:
-        await safe_answer(query, "Spinning reels…")
-    rt().sessions.active_locks.add(lock_key)
-    n = len(JACKPOT_REELS)
-    icon = lambda i: JACKPOT_REELS[i % n]
-    spin_no = locked["daily_jackpot_used"]
-
-    def frame(reels: list[int], locks: list[bool], note: str, pct: int) -> str:
-        mid = [f"【{icon(i)}】" if locks[p] else f" {icon(i)} " for p, i in enumerate(reels)]
-        return (
-            f"{header('🎰', 'Prism Jackpot')}\n{TOP_BAR}\n"
-            f"<i>{esc(trim_name(locked['name'], 16))} · Spin #{spin_no}/{CONFIG['JACKPOT_DAILY_LIMIT']}</i>\n"
-            f"▸ {mid[0]} ┃ {mid[1]} ┃ {mid[2]} ◂\n{MID_BAR}\n"
-            f"<i>{note}</i>\n{build_progress_bar(pct, 100, 10)}"
-        )
-
-    sent: Message | None = None
-    try:
-        r1, r2, r3 = random.randrange(n), random.randrange(n), random.randrange(n)
-        sent = await safe_reply(update, context, frame([random.randrange(n) for _ in range(3)], [False, False, False], "Spinning reels…", 20))
-
-        async def edit(t: str) -> None:
-            if sent:
-                try:
-                    await with_retry(lambda: context.bot.edit_message_text(chat_id=sent.chat_id, message_id=sent.message_id, text=t, parse_mode=ParseMode.HTML), retries=1)
-                except Exception:
-                    pass
-
-        await asyncio.sleep(0.7)
-        await edit(frame([r1, random.randrange(n), random.randrange(n)], [True, False, False], f"Reel 1 locked · {icon(r1)}", 55))
-        await asyncio.sleep(0.8)
-        await edit(frame([r1, r2, random.randrange(n)], [True, True, False], "Final reel slowing…" if r1 == r2 else "Reel 2 locked", 85))
-        await asyncio.sleep(0.8)
-
-        if r1 == r2 == r3:
-            reward, title, lbl = CONFIG["JACKPOT_WIN_3"], "Mega Jackpot!", "Mega Jackpot 3/3"
-        elif r1 == r2 or r2 == r3 or r1 == r3:
-            reward, title, lbl = CONFIG["JACKPOT_WIN_2"], "Double Match!", "Double Match 2/3"
+        msg_txt = f"⏳ Jackpot limit reached ({CONFIG['JACKPOT_DAILY_LIMIT']}/{CONFIG['JACKPOT_DAILY_LIMIT']}). Resets in {get_time_until_midnight_ist()}."
+        if edit:
+            await safe_edit(update, context, msg_txt, kb([back_row("act_home")]), "Daily limit reached")
         else:
-            reward, title, lbl = 0, "No Match", "No match"
-        final = await rt().db.settle_jackpot(tid, reward, lbl)
-        left = max(0, CONFIG["JACKPOT_DAILY_LIMIT"] - final["daily_jackpot_used"])
-        res_txt = (
-            f"{header('🎰', title)}\n{TOP_BAR}\n"
-            f"▸ 【{icon(r1)}】 ┃ 【{icon(r2)}】 ┃ 【{icon(r3)}】 ◂\n{MID_BAR}\n"
-            f"Prize · <code>+${fmt(reward)}</code>  ·  Balance · <code>${fmt(final['balance'])}</code>\n"
-            f"Spins left · <code>{left}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>"
+            await safe_reply(update, context, msg_txt)
+        return
+
+    rt().sessions.active_locks.add(tid)
+    try:
+        r1, r2, r3 = (random.choice(JACKPOT_REELS) for _ in range(3))
+        if r1 == r2 == r3:
+            reward, label = CONFIG["JACKPOT_WIN_3"], "JACKPOT 3/3!"
+        elif r1 == r2 or r2 == r3 or r1 == r3:
+            reward, label = CONFIG["JACKPOT_WIN_2"], "MATCH 2/3!"
+        else:
+            reward, label = 0, "No Match"
+        updated = await rt().db.settle_jackpot(tid, reward, f"Jackpot {label}")
+        left = max(0, CONFIG["JACKPOT_DAILY_LIMIT"] - updated["daily_jackpot_used"])
+        text = (
+            f"{header('🎰', 'Jackpot Reels')}\n{TOP_BAR}\n"
+            f"     ╔════════════╗\n"
+            f"     ║  {r1}  {r2}  {r3}  ║\n"
+            f"     ╚════════════╝\n"
+            f"├─ Result  · <b>{label}</b>\n"
+            f"├─ Reward  · <code>+${fmt(reward)}</code>\n"
+            f"├─ Spins   · <code>{left}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code> left\n"
+            f"└─ Balance · <code>${fmt(updated['balance'])}</code>"
         )
-        rows = [[btn(f"🎰 Spin Again ({left})", f"jp_again_{tid}")]] if left > 0 else []
-        rows.append([btn("💰 Wallet", "act_bal"), btn("‹ Menu", "act_home")])
-        if sent:
-            try:
-                await context.bot.edit_message_text(chat_id=sent.chat_id, message_id=sent.message_id, text=res_txt, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
-                return
-            except Exception:
-                pass
-        await safe_reply(update, context, res_txt, kb(rows))
-    except Exception as exc:
-        if sent is None:
-            await rt().db.refund_jackpot(tid)
-        rt().log.exception("Jackpot error: %s", exc)
+        rows = []
+        if left > 0:
+            rows.append([btn(f"🟢 Spin Again ({left} left)", f"jp_again_{tid}")])
+        rows.append(back_row("act_home"))
+        if edit:
+            await safe_edit(update, context, text, kb(rows), label)
+        else:
+            await safe_reply(update, context, text, kb(rows))
+    except Exception:
+        await rt().db.refund_jackpot(tid)
+        raise
     finally:
-        rt().sessions.active_locks.discard(lock_key)
+        rt().sessions.active_locks.discard(tid)
 
 
 async def cmd_jackpot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allow_cmd(update):
         return
-    await run_jackpot_spin(update, context)
+    await run_jackpot_spin(update, context, edit=False)
 
 
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allow_cmd(update):
         return
-    tid = str(update.effective_user.id)
     u = await rt().db.get_user(update.effective_user)
-    args = context.args or []
-    if len(args) != 2 or args[0].lower() not in QUIZ_MODE_ICON:
-        await safe_reply(update, context, f"{header('🧠', 'Anime Quiz')}\n{TOP_BAR}\nUsage: <code>/quiz [easy|medium|hard] [amount]</code>\nEasy 2x · Medium 3x · Hard 4x · Min <code>${fmt(CONFIG['QUIZ_MIN_BET'])}</code>")
+    tid = u["telegram_id"]
+    if any(q["uid"] == tid for q in rt().sessions.active_quizzes.values()):
+        await safe_reply(update, context, "⚠️ You already have an active quiz question open!")
         return
-    mode, amount = args[0].lower(), is_valid_int_amount(args[1])
-    if amount is None or amount < CONFIG["QUIZ_MIN_BET"]:
-        await safe_reply(update, context, f"✕ Minimum bet is <code>${fmt(CONFIG['QUIZ_MIN_BET'])}</code>.")
+    mode = "easy"
+    bet = CONFIG["QUIZ_MIN_BET"]
+    for raw in context.args or []:
+        low = raw.lower()
+        if low in CONFIG["QUIZ_MULTIPLIERS"]:
+            mode = low
+        else:
+            val = is_valid_int_amount(raw)
+            if val is not None:
+                bet = val
+    if bet < CONFIG["QUIZ_MIN_BET"]:
+        await safe_reply(update, context, f"ℹ️ Minimum quiz stake is <code>${fmt(CONFIG['QUIZ_MIN_BET'])}</code>.\nExample: <code>/quiz medium 5000</code>")
         return
-    status, _ = await rt().db.try_start_quiz(tid, amount)
+
+    status, cur = await rt().db.try_start_quiz(tid, bet)
     if status == "limit":
-        await safe_reply(update, context, f"🚫 Daily quiz limit reached (0/{CONFIG['QUIZ_DAILY_LIMIT']}).")
+        await safe_reply(update, context, f"⏳ Daily quiz limit reached ({CONFIG['QUIZ_DAILY_LIMIT']}/{CONFIG['QUIZ_DAILY_LIMIT']}).")
         return
     if status == "balance":
-        await safe_reply(update, context, f"✕ Insufficient balance: <code>${fmt(u['balance'])}</code>")
+        await safe_reply(update, context, f"⚠️ Insufficient balance (<code>${fmt(cur['balance'])}</code> available).")
         return
+
     item = random.choice(QUIZ_BANK[mode])
+    qid = gen_short_id("q")
     mult = CONFIG["QUIZ_MULTIPLIERS"][mode]
-    qz_id = gen_short_id(byte_len=4)
-    rt().sessions.active_quizzes[qz_id] = {
-        "userId": tid, "mode": mode, "bet": amount, "mult": mult,
-        "payout": amount * mult, "correctIndex": item["a"], "correctText": item["o"][item["a"]], "answered": False,
+    rt().sessions.active_quizzes[qid] = {
+        "id": qid,
+        "uid": tid,
+        "bet": bet,
+        "mode": mode,
+        "mult": mult,
+        "ans": int(item["a"]),
+        "options": item["o"],
+        "q": item["q"],
+        "created_at": time.monotonic(),
     }
-    markup = kb([[btn(f"{('A', 'B', 'C', 'D')[i]}. {opt}", f"qz_ans_{qz_id}_{i}")] for i, opt in enumerate(item["o"])])
-    if await safe_reply(
-        update, context,
-        f"{header('🧠', f'Quiz · {mode.upper()}')}\n{TOP_BAR}\n"
-        f"Stake <code>${fmt(amount)}</code> → Payout <code>${fmt(amount * mult)}</code> ({mult}x)\n{MID_BAR}\n"
-        f"<b>{esc(item['q'])}</b>",
-        markup,
-    ) is None:
-        rt().sessions.active_quizzes.pop(qz_id, None)
-        await rt().db.refund_quiz(tid, amount)
+    text = (
+        f"{header(QUIZ_MODE_ICON[mode], f'Anime Quiz · {mode.upper()} ({mult}×)')}\n{TOP_BAR}\n"
+        f"<b>{esc(item['q'])}</b>\n{MID_BAR}\n"
+        f"Stake · <code>${fmt(bet)}</code>  ·  Potential Win · <b>${fmt(bet * mult)}</b>"
+    )
+    rows = [[btn(f"{idx + 1}. {opt}", f"qz_ans_{qid}_{idx}")] for idx, opt in enumerate(item["o"])]
+    await safe_reply(update, context, text, kb(rows))
 
 
 async def cmd_bid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/bid [bet] [easy|medium|hard] — 3×3 Mines arena game."""
     if not allow_cmd(update):
         return
-    tid = str(update.effective_user.id)
     u = await rt().db.get_user(update.effective_user)
-    args = context.args or []
-    amount = is_valid_int_amount(args[0]) if len(args) == 2 else None
-    mode_key = args[1].lower() if len(args) == 2 else ""
-    mode = CONFIG["BID_MODES"].get(mode_key)
-    if amount is None or not mode:
-        await safe_reply(update, context, f"{header('💣', 'Mines Arena')}\n{TOP_BAR}\nUsage: <code>/bid [amount] [easy|medium|hard]</code>\nRange: <code>${fmt(CONFIG['BID_MIN_BET'])}–${fmt(CONFIG['BID_MAX_BET'])}</code>")
+    tid = u["telegram_id"]
+    if any(g["uid"] == tid for g in rt().sessions.active_mines.values()):
+        await safe_reply(update, context, "⚠️ Finish or cash out your current Mines board first!")
         return
-    if not (CONFIG["BID_MIN_BET"] <= amount <= CONFIG["BID_MAX_BET"]):
-        await safe_reply(update, context, f"✕ Bet must be between <code>${fmt(CONFIG['BID_MIN_BET'])}</code> and <code>${fmt(CONFIG['BID_MAX_BET'])}</code>.")
+    mode = "easy"
+    bet = CONFIG["BID_MIN_BET"]
+    for raw in context.args or []:
+        low = raw.lower()
+        if low in CONFIG["BID_MODES"]:
+            mode = low
+        else:
+            val = is_valid_int_amount(raw)
+            if val is not None:
+                bet = val
+    if not (CONFIG["BID_MIN_BET"] <= bet <= CONFIG["BID_MAX_BET"]):
+        await safe_reply(
+            update,
+            context,
+            f"ℹ️ Usage: <code>/bid &lt;amount&gt; [easy|medium|hard]</code>\nRange: <code>${fmt(CONFIG['BID_MIN_BET'])}</code> – <code>${fmt(CONFIG['BID_MAX_BET'])}</code>",
+        )
         return
-    ok, locked = await rt().db.try_start_bid(tid, amount)
+
+    ok, cur = await rt().db.try_start_bid(tid, bet)
     if not ok:
-        await safe_reply(update, context, f"✕ Insufficient balance: <code>${fmt(u['balance'])}</code>")
+        await safe_reply(update, context, f"⚠️ Insufficient balance (<code>${fmt(cur['balance'])}</code> available).")
         return
-    game_id = gen_short_id(byte_len=4)
+
+    cfg = CONFIG["BID_MODES"][mode]
+    bombs = set(random.sample(range(9), cfg["bombs"]))
+    gid = gen_short_id("m")
     game = {
-        "id": game_id, "userId": tid, "name": locked["name"], "modeKey": mode_key,
-        "modeLabel": mode["label"], "modeIcon": mode["icon"], "bet": amount,
-        "step_mult": mode["step_mult"], "bombs": random.sample(range(9), k=mode["bombs"]),
-        "safeTotal": 9 - mode["bombs"], "opened": [], "active": True, "busy": False,
+        "id": gid,
+        "uid": tid,
+        "name": u["name"],
+        "bet": bet,
+        "mode": mode,
+        "modeLabel": cfg["label"],
+        "stepMult": cfg["step_mult"],
+        "bombs": bombs,
+        "opened": set(),
+        "safeTotal": 9 - len(bombs),
+        "finished": False,
     }
-    rt().sessions.active_mines[game_id] = game
-    text, markup = build_mine_board(game)
-    if await safe_reply(update, context, text, markup) is None:
-        rt().sessions.active_mines.pop(game_id, None)
-        await rt().db.refund_bid(tid, amount)
+    rt().sessions.active_mines[gid] = game
+    text, markup = build_mine_board(game, reveal=False)
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_attack(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/attack (reply to opponent) — 5-round PvP attack, winner steals 25%."""
     if not allow_cmd(update):
         return
-    await cleanup_expired_duels(context.application)
+    msg = update.effective_message
+    if not msg or not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await safe_reply(update, context, "ℹ️ Reply to a player's message with <code>/attack</code> to challenge them!")
+        return
+    opp = msg.reply_to_message.from_user
+    if opp.is_bot or opp.id == update.effective_user.id:
+        await safe_reply(update, context, "⚠️ You cannot attack bots or yourself.")
+        return
+
     p1 = await rt().db.get_user(update.effective_user)
-    args = context.args or []
-    reply = update.effective_message.reply_to_message
-    target: dict[str, Any] | None = None
-    raw_amt: str | None = None
-    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID:
-        target, raw_amt = await rt().db.get_user(reply.from_user), (args[0] if args else None)
-    elif args and args[0].startswith("@"):
-        target, raw_amt = await rt().db.find_user_by_username(args[0]), (args[1] if len(args) > 1 else None)
-    if not target:
-        await safe_reply(update, context, f"{header('⚔️', 'PvP Duel')}\n{TOP_BAR}\nUsage: <code>/attack @user</code> (or reply) · Min balance: <code>${fmt(CONFIG['ATTACK_MIN_BAL'])}</code>")
+    p2 = await rt().db.get_user(opp)
+    min_bal = CONFIG["ATTACK_MIN_BAL"]
+    if p1["balance"] < min_bal or p2["balance"] < min_bal:
+        await safe_reply(update, context, f"⚠️ Both players need at least <code>${fmt(min_bal)}</code> to start an attack.")
         return
-    if target["telegram_id"] == p1["telegram_id"]:
-        await safe_reply(update, context, "✕ You cannot challenge yourself.")
+    if rt().sessions.find_active_duel(p1["telegram_id"]) or rt().sessions.find_active_duel(p2["telegram_id"]):
+        await safe_reply(update, context, "⚠️ One of the players is already in an active attack.")
         return
-    req_bal = CONFIG["ATTACK_MIN_BAL"]
-    if raw_amt is not None:
-        parsed = is_valid_int_amount(raw_amt)
-        if parsed is None or parsed < CONFIG["ATTACK_MIN_BAL"]:
-            await safe_reply(update, context, f"✕ Minimum duel requirement is <code>${fmt(CONFIG['ATTACK_MIN_BAL'])}</code>.")
-            return
-        req_bal = parsed
-    if rt().sessions.find_active_duel(p1["telegram_id"]) or rt().sessions.find_active_duel(target["telegram_id"]):
-        await safe_reply(update, context, "⏳ One of the players is already in an active duel.")
-        return
-    if p1["balance"] < req_bal or target["balance"] < req_bal:
-        await safe_reply(update, context, f"✕ Both players need at least <code>${fmt(req_bal)}</code>.")
-        return
-    if p1["daily_attack_used"] >= CONFIG["ATTACK_DAILY_LIMIT"]:
-        await safe_reply(update, context, f"🚫 Daily duel limit reached (0/{CONFIG['ATTACK_DAILY_LIMIT']}).")
-        return
-    duel_id = gen_short_id(byte_len=4)
-    duel = {
-        "id": duel_id, "status": "pending", "created_at": time.monotonic(), "last_action_at": time.monotonic(),
-        "chatId": update.effective_chat.id, "msgId": None,
-        "p1Id": p1["telegram_id"], "p1Name": p1["name"], "p2Id": target["telegram_id"], "p2Name": target["name"],
-        "minBalRequired": req_bal, "p1Stake": 0, "p2Stake": 0,
-        "round": 1, "turn": 1, "p1Score": 0, "p2Score": 0, "p1Roll": None, "history": [], "rolling": False,
+
+    duel_id = gen_short_id("a")
+    duel: dict[str, Any] = {
+        "id": duel_id,
+        "chatId": update.effective_chat.id,
+        "msgId": None,
+        "p1Id": p1["telegram_id"],
+        "p1Name": p1["name"],
+        "p2Id": p2["telegram_id"],
+        "p2Name": p2["name"],
+        "p1Score": 0,
+        "p2Score": 0,
+        "p1Stake": 0,
+        "p2Stake": 0,
+        "round": 1,
+        "turn": 1,
+        "p1Roll": None,
+        "history": [],
+        "status": "pending",
+        "rolling": False,
+        "created_at": time.monotonic(),
+        "last_action_at": time.monotonic(),
     }
     rt().sessions.active_attacks[duel_id] = duel
+    text = (
+        f"{header('⚔️', 'Attack Challenge')}\n{TOP_BAR}\n"
+        f"<b>{esc(trim_name(p1['name'], 16))}</b> challenged <b>{esc(trim_name(p2['name'], 16))}</b>!\n"
+        f"├─ Format  · 5 rounds (Overtime tiebreak)\n"
+        f"├─ Stakes  · 25% of balance locked in escrow\n"
+        f"└─ Decline · 5% penalty goes to global vault\n"
+        f"<i>Expires in 2 minutes.</i>"
+    )
     sent = await safe_reply(
-        update, context,
-        f"{header('⚔️', 'Duel Challenge')}\n{TOP_BAR}\n"
-        f"<b>{esc(trim_name(p1['name'], 14))}</b> vs <b>{esc(trim_name(target['name'], 14))}</b>\n"
-        "▸ Best of 5 dice rounds · Winner takes <b>25%</b>\n"
-        "▸ Declining costs <b>5%</b> (sent to global vault)",
-        kb([[btn("⚔️ Accept Duel", f"atk_acc_{duel_id}"), btn("🏳️ Decline (-5%)", f"atk_dec_{duel_id}")]]),
+        update,
+        context,
+        text,
+        kb([[btn("🟢 Accept Attack", f"atk_acc_{duel_id}"), btn("🔴 Decline (-5%)", f"atk_dec_{duel_id}")]]),
     )
     if sent:
         duel["msgId"] = sent.message_id
-    else:
-        rt().sessions.active_attacks.pop(duel_id, None)
+
+
+async def _resolve_target_user(update: Update, args: list[str]) -> tuple[dict[str, Any] | None, list[str]]:
+    """Resolve target user from reply, @username, or numeric ID."""
+    msg = update.effective_message
+    if msg and msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot:
+        u = await rt().db.get_user(msg.reply_to_message.from_user)
+        return u, args
+    if not args:
+        return None, args
+    first = args[0].strip()
+    if first.startswith("@"):
+        return await rt().db.find_user_by_username(first), args[1:]
+    if re.fullmatch(r"\d{5,16}", first):
+        return await rt().db.find_user_by_id(first), args[1:]
+    return None, args
 
 
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allow_cmd(update):
         return
-    await cleanup_expired_transfers(context.application)
     sender = await rt().db.get_user(update.effective_user)
-    args = context.args or []
-    reply = update.effective_message.reply_to_message
-    receiver: dict[str, Any] | None = None
-    raw_amt = ""
-    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID and len(args) == 1:
-        receiver, raw_amt = await rt().db.get_user(reply.from_user), args[0]
-    elif len(args) == 2 and args[0].startswith("@"):
-        receiver, raw_amt = await rt().db.find_user_by_username(args[0]), args[1]
-    if not receiver:
-        await safe_reply(update, context, f"{header('💸', 'Player Transfer')}\n{TOP_BAR}\nUsage: <code>/transfer @user [amount]</code> (or reply) · 5% tax goes to vault.", auto_delete=True)
-        return
-    if receiver["telegram_id"] == sender["telegram_id"]:
-        await safe_reply(update, context, "✕ You cannot transfer coins to yourself.", auto_delete=True)
-        return
-    amount = is_valid_int_amount(raw_amt)
-    if amount is None or amount < CONFIG["TRANSFER_MIN_AMOUNT"]:
-        await safe_reply(update, context, f"✕ Minimum transfer is <code>${fmt(CONFIG['TRANSFER_MIN_AMOUNT'])}</code>.", auto_delete=True)
-        return
     if rt().sessions.find_pending_transfer(sender["telegram_id"]):
-        await safe_reply(update, context, "⏳ You already have a pending transfer confirmation.", auto_delete=True)
+        await safe_reply(update, context, "⚠️ You already have a pending transfer confirmation.")
+        return
+    target, rest = await _resolve_target_user(update, list(context.args or []))
+    if not target or not rest:
+        await safe_reply(update, context, "ℹ️ Usage: <code>/transfer @user &lt;amount&gt;</code> (or reply to a user).")
+        return
+    if target["telegram_id"] == sender["telegram_id"]:
+        await safe_reply(update, context, "⚠️ You cannot transfer coins to yourself.")
+        return
+    amount = is_valid_int_amount(rest[0])
+    if amount is None or amount < CONFIG["TRANSFER_MIN_AMOUNT"]:
+        await safe_reply(update, context, "⚠️ Enter a valid positive whole amount.")
         return
     if sender["balance"] < amount:
-        await safe_reply(update, context, f"✕ Insufficient balance: <code>${fmt(sender['balance'])}</code>", auto_delete=True)
+        await safe_reply(update, context, f"⚠️ Insufficient balance (<code>${fmt(sender['balance'])}</code> available).")
         return
-    tax, fee_lbl = get_transfer_fee(amount)
-    txn_id = gen_short_id("TX", byte_len=3)
+
+    tax, tax_label = get_transfer_fee(amount)
+    txn_id = gen_short_id("tx")
     txn = {
-        "id": txn_id, "status": "pending", "created_at": time.monotonic(), "chatId": update.effective_chat.id, "msgId": None,
-        "senderId": sender["telegram_id"], "senderName": sender["name"],
-        "receiverId": receiver["telegram_id"], "receiverName": receiver["name"], "amount": amount,
+        "id": txn_id,
+        "senderId": sender["telegram_id"],
+        "senderName": sender["name"],
+        "receiverId": target["telegram_id"],
+        "receiverName": target["name"],
+        "amount": amount,
+        "tax": tax,
+        "received": amount - tax,
+        "status": "pending",
+        "chatId": update.effective_chat.id,
+        "msgId": None,
+        "created_at": time.monotonic(),
     }
     rt().sessions.active_transfers[txn_id] = txn
-    sent = await safe_reply(
-        update, context,
+    text = (
         f"{header('💸', 'Confirm Transfer')}\n{TOP_BAR}\n"
-        f"From <b>{esc(trim_name(sender['name'], 14))}</b> → To <b>{esc(trim_name(receiver['name'], 14))}</b>\n"
+        f"├─ Ticket   · <code>#{txn_id}</code>\n"
+        f"├─ To       · <b>{esc(trim_name(target['name'], 16))}</b>\n"
         f"├─ Amount   · <code>${fmt(amount)}</code>\n"
-        f"├─ Vault Tax· {fee_lbl}\n"
-        f"└─ Net Sent · <code>${fmt(amount - tax)}</code>\n<i>Expires in 2 minutes.</i>",
-        kb([[btn("✓ Confirm Send", f"txn_ok_{txn_id}"), btn("✕ Cancel", f"txn_no_{txn_id}")]]),
-        auto_delete=True,
+        f"├─ Fee      · <code>${fmt(tax)}</code> ({esc(tax_label)})\n"
+        f"└─ Receives · <b>${fmt(amount - tax)}</b>\n"
+        f"<i>Confirm within 2 minutes.</i>"
+    )
+    sent = await safe_reply(
+        update,
+        context,
+        text,
+        kb([[btn("🟢 Confirm Send", f"txn_ok_{txn_id}"), btn("✕ Cancel", f"txn_no_{txn_id}")]]),
     )
     if sent:
         txn["msgId"] = sent.message_id
-    else:
-        rt().sessions.active_transfers.pop(txn_id, None)
 
 
 async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3830,864 +3634,921 @@ async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     u = await rt().db.get_user(update.effective_user)
     text, markup = build_store_home_view(u)
-    await safe_reply(update, context, text, markup, auto_delete=True)
+    await safe_reply(update, context, text, markup)
 
 
 async def cmd_guild(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allow_cmd(update):
         return
-    rt().sessions.cleanup_invites()
     u = await rt().db.get_user(update.effective_user)
-    args = context.args or []
+    tid = u["telegram_id"]
+    args = list(context.args or [])
     sub = args[0].lower() if args else ""
-    if update.effective_chat.type != ChatType.PRIVATE and sub in ("", "panel", "create"):
-        uname = context.bot.username
-        markup = kb([[InlineKeyboardButton("🛡️ Open Guild DM", url=f"https://t.me/{uname}?start=guild")]]) if uname else None
-        await safe_reply(update, context, f"{header('🛡️', 'Guilds (DM)')}\n{TOP_BAR}\n<i>Manage your guild privately inside the bot DM.</i>", markup, auto_delete=True)
-        return
+
     if sub == "create":
-        name = re.sub(r"\s+", " ", " ".join(args[1:])).strip()
-        if not (2 <= len(name) <= 18):
-            await safe_reply(update, context, "✕ Guild name must be 2–18 characters long.", auto_delete=True)
+        name = " ".join(args[1:]).strip()[:24]
+        if len(name) < 2:
+            await safe_reply(update, context, f"ℹ️ Usage: <code>/guild create &lt;Name&gt;</code> (Cost: <code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>)")
             return
-        status, g = await rt().db.create_guild(u["telegram_id"], name)
-        if status == "ok" and g:
-            text, markup = build_guild_panel_view(g, u["telegram_id"])
-            await safe_reply(update, context, text, markup, auto_delete=True)
-        else:
-            msgs = {"already_in_guild": "You are already inside a guild.", "name_taken": "That guild name is already taken.", "balance": f"Requires ${fmt(CONFIG['GUILD_CREATE_COST'])}."}
-            await safe_reply(update, context, f"✕ {msgs.get(status, 'Could not create guild.')}", auto_delete=True)
+        status, g = await rt().db.create_guild(tid, name)
+        if status == "already_in_guild":
+            await safe_reply(update, context, "⚠️ You are already a member of a guild.")
+        elif status == "name_taken":
+            await safe_reply(update, context, "⚠️ That guild name is already taken.")
+        elif status == "balance":
+            await safe_reply(update, context, f"⚠️ Founding a guild costs <code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>.")
+        elif status == "ok" and g:
+            text, markup = build_guild_panel_view(g, tid)
+            await safe_reply(update, context, text, markup)
         return
+
     if sub == "invite":
         g = await rt().db.get_guild(u["guild_id"])
         if not g:
-            await safe_reply(update, context, "✕ You are not in a guild.", auto_delete=True)
+            await safe_reply(update, context, "⚠️ Create or join a guild first.")
             return
-        if u["guild_role"] not in ("leader", "vice"):
-            await safe_reply(update, context, "✕ Only the Leader or a Vice-Leader can invite members.", auto_delete=True)
+        role = next((m["role"] for m in g["members"] if m["telegram_id"] == tid), "member")
+        if role not in ("leader", "vice"):
+            await safe_reply(update, context, "🔒 Only the Leader or Vice Leader can invite members.")
             return
-        reply = update.effective_message.reply_to_message
-        arg = args[1] if len(args) > 1 else ""
-        target = await rt().db.get_user(reply.from_user) if (reply and reply.from_user and not reply.from_user.is_bot) else (await rt().db.find_user_by_username(arg) if arg.startswith("@") else (await rt().db.find_user_by_id(arg) if arg.isdigit() else None))
-        if not target or target["guild_id"] is not None or target["telegram_id"] == u["telegram_id"]:
-            await safe_reply(update, context, "✕ Invalid player or user already belongs to a guild.", auto_delete=True)
+        target, _ = await _resolve_target_user(update, args[1:])
+        if not target:
+            await safe_reply(update, context, "ℹ️ Usage: <code>/guild invite @user</code> (or reply to their message).")
             return
-        inv_id = gen_short_id(byte_len=4)
-        rt().sessions.active_guild_invites[inv_id] = {"id": inv_id, "guildId": g["id"], "targetId": target["telegram_id"], "created_at": time.monotonic()}
-        ok_dm = await safe_dm(
-            context.bot,
-            target["telegram_id"],
-            f"{header('✉️', 'Guild Invitation')}\n{TOP_BAR}\n<b>{esc(u['name'])}</b> invited you to join <b>{esc(g['name'])}</b>.",
-            kb([[btn("✓ Accept", f"gld_inv_ok_{inv_id}"), btn("✕ Decline", f"gld_inv_no_{inv_id}")]]),
+        inv_id = gen_short_id("gi")
+        rt().sessions.active_guild_invites[inv_id] = {
+            "id": inv_id,
+            "guild_id": g["id"],
+            "guild_name": g["name"],
+            "target_id": target["telegram_id"],
+            "created_at": time.monotonic(),
+        }
+        await safe_reply(
+            update,
+            context,
+            f"{header('🛡️', 'Guild Invitation')}\n{MID_BAR}\n"
+            f"<b>{esc(trim_name(target['name'], 16))}</b>, you've been invited to join <b>{esc(g['name'])}</b>!",
+            kb([[btn("🟢 Accept Invite", f"gld_join_{inv_id}"), btn("✕ Decline", f"gld_decline_{inv_id}")]]),
         )
-        await safe_reply(update, context, f"✅ Invite sent to <b>{esc(target['name'])}</b>!" if ok_dm else "⚠️ Could not DM that user (they must start the bot first).", auto_delete=True)
         return
+
     if sub == "leave":
-        status, gname = await rt().db.leave_guild(u["telegram_id"])
-        await safe_reply(update, context, f"🗑️ <b>{esc(gname)}</b> was disbanded." if status == "disbanded" else (f"🚪 You left <b>{esc(gname)}</b>." if status == "left" else "✕ You are not in a guild."), auto_delete=True)
+        status, gname = await rt().db.leave_guild(tid)
+        if status == "none":
+            await safe_reply(update, context, "ℹ️ You are not currently in a guild.")
+        elif status == "disbanded":
+            await safe_reply(update, context, f"🛡️ Last member left — guild <b>{esc(gname)}</b> has been disbanded.")
+        else:
+            await safe_reply(update, context, f"🛡️ You left guild <b>{esc(gname)}</b>.")
         return
-    if sub == "disband":
-        status, gname = await rt().db.disband_guild(u["telegram_id"])
-        await safe_reply(update, context, f"🗑️ <b>{esc(gname)}</b> disbanded." if status == "ok" else "✕ Only the Guild Leader can disband the guild.", auto_delete=True)
-        return
+
     g = await rt().db.get_guild(u["guild_id"])
-    if not g:
-        await safe_reply(update, context, f"{header('🛡️', 'Guild Hall')}\n{TOP_BAR}\nCreate one with <code>/guild create Name</code> (<code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>).", kb([back_row("act_home")]), auto_delete=True)
+    if g:
+        text, markup = build_guild_panel_view(g, tid)
+        await safe_reply(update, context, text, markup)
         return
-    text, markup = build_guild_panel_view(g, u["telegram_id"])
-    await safe_reply(update, context, text, markup, auto_delete=True)
 
-
-async def cmd_trade_coming_soon(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user and not is_anonymous_group_actor(update.effective_user):
-        await rt().db.get_user(update.effective_user)
     await safe_reply(
-        update, context,
-        f"{header('⏳', 'Card Trading · Coming Soon')}\n{TOP_BAR}\n"
-        "Player-to-player card trading is currently in development so the arena launches rock-solid.\n\n"
-        "In the meantime, browse <b>/auction</b>, check your <b>/cards</b>, or open crates in <b>/store</b>!",
-        kb([[btn("🔨 Auctions", "act_auction"), btn("🃏 My Cards", "act_cards_ALL_0")], back_row("act_home")]),
-        auto_delete=True,
+        update,
+        context,
+        f"{header('🛡️', 'Guild Hall')}\n{TOP_BAR}\n"
+        "You are not in a guild yet.\n\n"
+        f"▸ Found one: <code>/guild create MyGuild</code>\n"
+        f"▸ Creation cost: <code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>\n"
+        f"▸ Max roster: <code>{CONFIG['GUILD_MAX_MEMBERS']}</code> players",
+        kb([[btn("🏆 Guild Rankings", "lb_p_2")], back_row("act_home")]),
     )
 
 
-async def _resolve_target_user(update: Update, args: list[str]) -> tuple[dict[str, Any] | None, list[str]]:
-    reply = update.effective_message.reply_to_message if update.effective_message else None
-    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID:
-        return await rt().db.get_user(reply.from_user), args
-    if args and args[0].startswith("@"):
-        return await rt().db.find_user_by_username(args[0]), args[1:]
-    if args and args[0].isdigit() and args[0] != ANON_GROUP_ID:
-        u = await rt().db.find_user_by_id(args[0])
-        if u is None:
-            return {"telegram_id": args[0], "name": f"User {args[0]}", "username": None, "_placeholder": True}, args[1:]
-        return u, args[1:]
-    return None, args
+async def cmd_trade_coming_soon(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    await rt().db.get_user(update.effective_user)
+    await safe_reply(
+        update,
+        context,
+        f"{header('🔄', 'Card Trading · Coming Soon')}\n{TOP_BAR}\n"
+        "Direct peer-to-peer card trading is currently in development and will launch in an upcoming update.\n\n"
+        "<i>In the meantime, collect cards in /auction and open Mystery Crates in /store!</i>",
+        kb([[btn("🔨 Live Auctions", "act_auction"), btn("🟣 My Cards", "act_cards_ALL_0")], back_row("act_home")]),
+    )
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner & staff control panel plus /admin add|remove shortcuts."""
-    if not update.effective_user:
+    if not allow_cmd(update):
         return
-    tid = str(update.effective_user.id)
+    u = await rt().db.get_user(update.effective_user)
+    tid = u["telegram_id"]
     is_owner = rt().settings.is_owner(tid)
-    has_any_staff = is_owner or any([await has_perm(tid, p) for p in ADMIN_PERMS])
-    if not has_any_staff:
-        await safe_reply(update, context, "✕ This panel is restricted to authorized staff.", auto_delete=True)
+    if not is_owner and not await has_perm(tid, "auction") and not await has_perm(tid, "notify") and not await has_perm(tid, "stats"):
+        await safe_reply(update, context, "🔒 Restricted to bot owner and authorized staff.")
         return
-    args = context.args or []
-    sub = args[0].lower() if args else ""
-    if sub == "add" and is_owner:
+
+    args = list(context.args or [])
+    if args and args[0].lower() in ("add", "remove", "del"):
+        if not is_owner:
+            await safe_reply(update, context, "🔒 Only the bot owner can manage admin accounts.")
+            return
+        sub = args[0].lower()
         target, _ = await _resolve_target_user(update, args[1:])
         if not target:
-            await safe_reply(update, context, "Usage: <code>/admin add @user|ID</code> (or reply)", auto_delete=True)
+            await safe_reply(update, context, f"ℹ️ Usage: <code>/admin {sub} @user</code> (or user ID / reply).")
             return
-        adm = await rt().db.add_admin(target["telegram_id"], tid)
-        text, markup = build_admin_detail_view(adm)
-        await safe_reply(update, context, text, markup)
+        if sub == "add":
+            rec = await rt().db.add_admin(target["telegram_id"], tid)
+            text, markup = build_admin_detail_view(rec)
+            await safe_reply(update, context, text, markup)
+        else:
+            ok = await rt().db.remove_admin(target["telegram_id"])
+            await safe_reply(update, context, "✅ Admin removed." if ok else "ℹ️ That user was not an admin.")
         return
-    if sub in ("remove", "del") and is_owner:
-        target, _ = await _resolve_target_user(update, args[1:])
-        if not target:
-            await safe_reply(update, context, "Usage: <code>/admin remove @user|ID</code> (or reply)", auto_delete=True)
-            return
-        removed = await rt().db.remove_admin(target["telegram_id"])
-        await safe_reply(update, context, "✅ Admin removed." if removed else "✕ That user is not in the admin list.", auto_delete=True)
-        return
+
     text, markup = await build_admin_home_view(tid)
     await safe_reply(update, context, text, markup)
 
 
 async def cmd_gift(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not await has_perm(update.effective_user.id, "gift"):
+    if not allow_cmd(update):
         return
-    target, rest = await _resolve_target_user(update, context.args or [])
-    amount = is_valid_int_amount(rest[0]) if rest else None
-    if not target or target.get("_placeholder") or amount is None or amount <= 0:
-        await safe_reply(update, context, "Usage: <code>/gift @user|ID|reply &lt;amount&gt;</code>", auto_delete=True)
+    actor = await rt().db.get_user(update.effective_user)
+    if not await has_perm(actor["telegram_id"], "gift"):
+        await safe_reply(update, context, "🔒 You need the <code>gift</code> permission to grant coins.")
+        return
+    target, rest = await _resolve_target_user(update, list(context.args or []))
+    if not target or not rest:
+        await safe_reply(update, context, "ℹ️ Usage: <code>/gift @user &lt;amount&gt;</code> (or reply).")
+        return
+    amount = is_valid_int_amount(rest[0])
+    if amount is None:
+        await safe_reply(update, context, "⚠️ Enter a valid positive whole amount.")
         return
     updated = await rt().db.grant_gift(target["telegram_id"], amount)
     if not updated:
-        await safe_reply(update, context, "✕ Player not found.", auto_delete=True)
+        await safe_reply(update, context, "⚠️ Target player not found.")
         return
-    await safe_dm(context.bot, updated["telegram_id"], f"{header('🎀', 'Staff Gift Received')}\n{MID_BAR}\nAmount · <code>+${fmt(amount)}</code>\nNew Balance · <code>${fmt(updated['balance'])}</code>")
-    await safe_reply(update, context, f"✅ Sent <code>+${fmt(amount)}</code> to <b>{esc(updated['name'])}</b> (Balance: <code>${fmt(updated['balance'])}</code>)", auto_delete=True)
-
-
-async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not await has_perm(update.effective_user.id, "stats"):
-        return
-    st = await rt().db.get_admin_stats()
-    sess = rt().sessions
     await safe_reply(
-        update, context,
-        f"{header('📊', 'SQLite 3 Diagnostics')}\n{TOP_BAR}\n"
-        f"├─ Engine   · <code>SQLite {sqlite3.sqlite_version} (WAL)</code>\n"
-        f"├─ DB + WAL · <code>{st['db_bytes'] / 1024:.1f} KB</code>\n"
-        f"├─ Players  · <code>{st['users']:,}</code>  ·  Admins · <code>{st['admins']}</code>\n"
-        f"├─ Guilds   · <code>{st['guilds']:,}</code>  ·  Ledger · <code>{st['txns']:,}</code>\n"
-        f"├─ Cards    · <code>{st['catalog_cards']}</code> catalog · <code>{st['owned_copies']}</code> owned\n"
-        f"├─ Auctions · <code>{st['open_auctions']}</code> open\n"
-        f"├─ Supply   · <code>${fmt(st['total_balance'])}</code>\n"
-        f"└─ Vault    · <code>${fmt(st['vault'])}</code>\n{MID_BAR}\n"
-        f"Sessions · Mines <code>{len(sess.active_mines)}</code> · Duels <code>{len(sess.active_attacks)}</code> · Wizards <code>{len(sess.auction_wizards)}</code>",
-        kb([back_row("adm_home", "‹ Admin Panel")]),
-        auto_delete=True,
+        update,
+        context,
+        f"{header('🎁', 'Staff Gift Issued')}\n{MID_BAR}\n"
+        f"├─ To      · <b>{esc(trim_name(updated['name'], 16))}</b>\n"
+        f"├─ Granted · <code>+${fmt(amount)}</code>\n"
+        f"└─ Balance · <code>${fmt(updated['balance'])}</code>",
     )
 
 
-async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not rt().settings.is_owner(update.effective_user.id):
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
         return
-    with tempfile.NamedTemporaryFile(prefix="aniverse_backup_", suffix=".db", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-    try:
-        await rt().db.backup_to(tmp_path)
-        with tmp_path.open("rb") as fh:
-            await context.bot.send_document(
-                chat_id=update.effective_user.id, document=fh,
-                filename=f"aniverse_arena_{get_today_ist()}.db",
-                caption=f"✅ Online SQLite 3 backup ({get_timestamp_ist()})",
-            )
-        if update.effective_chat.type != ChatType.PRIVATE:
-            await safe_reply(update, context, "✅ Hot SQLite 3 backup sent to your DM.", auto_delete=True)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    actor = await rt().db.get_user(update.effective_user)
+    if not await has_perm(actor["telegram_id"], "stats"):
+        await safe_reply(update, context, "🔒 You need the <code>stats</code> permission.")
+        return
+    s = await rt().db.get_admin_stats()
+    text = (
+        f"{header('📊', 'SQLite 3 System Stats')}\n{TOP_BAR}\n"
+        f"├─ Players      · <code>{s['users']:,}</code>\n"
+        f"├─ Guilds       · <code>{s['guilds']:,}</code>\n"
+        f"├─ Catalog Cards· <code>{s['catalog_cards']:,}</code>\n"
+        f"├─ Cards Owned  · <code>{s['owned_cards']:,}</code>\n"
+        f"├─ Live Auctions· <code>{s['open_auctions']:,}</code>\n"
+        f"├─ Total Bids   · <code>{s['total_bids']:,}</code>\n"
+        f"├─ Ledger Rows  · <code>{s['transactions']:,}</code>\n"
+        f"├─ Bot Admins   · <code>{s['admins']:,}</code>\n"
+        f"├─ Economy Sum  · <code>${fmt(s['economy_total'])}</code>\n"
+        f"├─ Global Vault · <code>${fmt(s['vault'])}</code>\n"
+        f"└─ DB File Size · <code>{s['db_bytes'] / 1024:.1f} KB</code>"
+    )
+    await safe_reply(update, context, text, kb([back_row("adm_home", "‹ Admin")]))
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    actor = await rt().db.get_user(update.effective_user)
+    if not rt().settings.is_owner(actor["telegram_id"]):
+        await safe_reply(update, context, "🔒 Owner-only command.")
+        return
+    stamp = now_ist().strftime("%Y%m%d_%H%M%S")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        dest = Path(tmpdir) / f"aniverse_backup_{stamp}.sqlite3"
+        await rt().db.backup_to(dest)
+        try:
+            with dest.open("rb") as fh:
+                await context.bot.send_document(
+                    chat_id=update.effective_chat.id,
+                    document=fh,
+                    filename=dest.name,
+                    caption=f"💾 <b>SQLite 3 Hot Backup</b> · <code>{stamp} IST</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as exc:
+            await safe_reply(update, context, f"⚠️ Backup upload failed: {esc(str(exc))}")
 
 
 async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle wizard uploads, custom bid/admin prompts, and group XP counting."""
-    msg, u, chat = update.effective_message, update.effective_user, update.effective_chat
-    if not msg or not u or not chat or is_anonymous_group_actor(u):
+    """Routes active 4-step auction wizard inputs, interactive prompts, and group XP."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or user.is_bot or is_anonymous_group_actor(user):
         return
-    tid = str(u.id)
 
-    # 1. Active 4-step Auction Upload Wizard
-    wiz = rt().sessions.auction_wizards.get(tid)
-    if wiz is not None and chat.type == ChatType.PRIVATE:
-        wiz["updated_at"] = time.monotonic()
-        step = wiz["step"]
-        if step == 1:
-            if not msg.photo:
-                await safe_reply(update, context, "⚠️ Please send a <b>Photo</b> for Step 1 (or tap Cancel).", kb([[btn("✕ Cancel", "wiz_cancel")]]))
+    tid = str(user.id)
+
+    # 1) Active interactive text prompt (custom bid, add admin, set auction chat, broadcast)
+    prompt = rt().sessions.input_prompts.get(tid)
+    if prompt and msg.text and not msg.text.startswith("/"):
+        raw = msg.text.strip()
+        if raw.lower() == "cancel":
+            rt().sessions.input_prompts.pop(tid, None)
+            await safe_reply(update, context, "✕ Action cancelled.", kb([back_row("act_home")]))
+            return
+
+        kind = prompt["kind"]
+        rt().sessions.input_prompts.pop(tid, None)
+
+        if kind == "custom_bid":
+            lot_id = int(prompt["auction_id"])
+            amt = is_valid_int_amount(raw)
+            if amt is None:
+                await safe_reply(update, context, "⚠️ Enter a valid whole number bid.", kb([[btn("‹ Back to Lot", f"auc_view_{lot_id}")]]))
                 return
-            wiz["photo_file_id"] = msg.photo[-1].file_id
-            wiz["step"] = 2
-            text, markup = build_wizard_step_view(wiz)
+            status, note, auc = await _execute_auction_bid_flow(context.bot, tid, lot_id, amt)
+            if status == "ok" and auc:
+                await safe_reply(
+                    update,
+                    context,
+                    format_auction_caption(auc),
+                    build_auction_markup(auc, show_back=True, is_manager=await has_perm(tid, "auction")),
+                )
+            else:
+                await safe_reply(update, context, f"⚠️ {esc(note)}", kb([[btn("‹ Back to Lot", f"auc_view_{lot_id}")]]))
+            return
+
+        if kind == "add_admin":
+            if not rt().settings.is_owner(tid):
+                return
+            target = await rt().db.find_user_by_username(raw) if raw.startswith("@") else (await rt().db.find_user_by_id(raw) if re.fullmatch(r"\d{5,16}", raw) else None)
+            if not target:
+                await safe_reply(update, context, "⚠️ Player not found in SQLite. Have them send /start first!", kb([back_row("adm_admins", "‹ Back to Admins")]))
+                return
+            rec = await rt().db.add_admin(target["telegram_id"], tid)
+            text, markup = build_admin_detail_view(rec)
             await safe_reply(update, context, text, markup)
             return
-        if step == 2 and msg.text:
-            raw = msg.text.strip()
-            if "|" in raw:
-                nm, anime = [p.strip() for p in raw.split("|", 1)]
-            else:
-                nm, anime = raw, "Exclusive Drop"
-            if not (2 <= len(nm) <= 48):
-                await safe_reply(update, context, "⚠️ Card name must be 2–48 characters.", kb([[btn("‹ Back", "wiz_back_1"), btn("✕ Cancel", "wiz_cancel")]]))
+
+        if kind == "set_auction_chat":
+            if not rt().settings.is_owner(tid):
                 return
-            wiz["name"], wiz["anime"] = nm, (anime[:36] or "Exclusive Drop")
+            if not re.fullmatch(r"-?\d{5,20}|@[A-Za-z0-9_]{4,32}", raw):
+                await safe_reply(update, context, "⚠️ Invalid chat ID. Use numeric ID like <code>-1001234567890</code> or <code>@channelname</code>.", kb([back_row("adm_home", "‹ Admin")]))
+                return
+            await rt().db.set_auction_chat_id(raw)
+            await safe_reply(update, context, f"✅ <b>AUCTION_CHAT_ID</b> updated to <code>{esc(raw)}</code>.", kb([back_row("adm_home", "‹ Back to Admin")]))
+            return
+
+        if kind == "broadcast":
+            if not await has_perm(tid, "notify"):
+                return
+            sent = await notify_opt_in_users(
+                context.bot,
+                f"{header('📢', 'Arena Announcement')}\n{MID_BAR}\n{esc(raw)}",
+                kb([[btn("🔨 Auctions", "act_auction"), btn("⌂ Menu", "act_home")]]),
+            )
+            await safe_reply(update, context, f"✅ Broadcast delivered to <code>{sent}</code> opted-in player(s).", kb([back_row("adm_home", "‹ Back to Admin")]))
+            return
+
+    # 2) Active 4-step Auction Upload Wizard
+    wiz = rt().sessions.auction_wizards.get(tid)
+    if wiz and (not msg.text or not msg.text.startswith("/")):
+        step = wiz["step"]
+        wiz["updated_at"] = time.monotonic()
+
+        if step == 1:
+            if msg.photo:
+                wiz["photo_file_id"] = msg.photo[-1].file_id
+                wiz["step"] = 2
+                text, markup = build_wizard_step_view(wiz)
+                await safe_reply(update, context, text, markup)
+            else:
+                await safe_reply(update, context, "⚠️ Please send a <b>card photo</b> image for Step 1.", kb([[btn("✕ Cancel", "wiz_cancel")]]))
+            return
+
+        if step == 2 and msg.text:
+            parts = [p.strip() for p in msg.text.split("|", 1)]
+            name = parts[0][:48]
+            anime = parts[1][:36] if len(parts) > 1 and parts[1] else "Exclusive Drop"
+            if len(name) < 2:
+                await safe_reply(update, context, "⚠️ Card name must be at least 2 characters.", kb([[btn("‹ Back", "wiz_back_1"), btn("✕ Cancel", "wiz_cancel")]]))
+                return
+            wiz["name"] = name
+            wiz["anime"] = anime
             wiz["step"] = 3
             text, markup = build_wizard_step_view(wiz)
             await safe_reply(update, context, text, markup)
             return
+
         if step == 3 and msg.text:
             cid = normalize_card_id(msg.text)
             if not cid:
-                await safe_reply(update, context, "⚠️ Invalid Card ID. Use 1–12 letters/numbers (e.g. <code>A1</code>).", kb([[btn("‹ Back", "wiz_back_2"), btn("✕ Cancel", "wiz_cancel")]]))
+                await safe_reply(update, context, "⚠️ Card ID must be 1–12 alphanumeric characters (e.g. <code>A1</code>).", kb([[btn("‹ Back", "wiz_back_2"), btn("✕ Cancel", "wiz_cancel")]]))
                 return
             wiz["card_id"] = cid
             wiz["step"] = 4
             text, markup = build_wizard_step_view(wiz)
             await safe_reply(update, context, text, markup)
             return
+
         if step == 4 and msg.text:
-            txt = msg.text.strip()
-            cap = txt.capitalize()
+            raw = msg.text.strip()
+            cap = raw.capitalize()
             if cap in AUCTION_RARITIES:
                 wiz["rarity"] = cap
-            else:
-                amt = is_valid_int_amount(txt)
-                if amt is None or amt < CONFIG["AUCTION_MIN_START_BID"]:
-                    await safe_reply(update, context, f"⚠️ Send a starting bid ≥ <code>${fmt(CONFIG['AUCTION_MIN_START_BID'])}</code> or tap a rarity button.", kb([[btn("‹ Back", "wiz_back_3"), btn("✕ Cancel", "wiz_cancel")]]))
-                    return
-                wiz["starting_bid"] = amt
-            text, markup = build_wizard_step_view(wiz)
-            await safe_reply(update, context, text, markup)
+                text, markup = build_wizard_step_view(wiz)
+                await safe_reply(update, context, text, markup)
+                return
+            val = is_valid_int_amount(raw)
+            if val is not None and val >= CONFIG["AUCTION_MIN_START_BID"]:
+                wiz["starting_bid"] = val
+                text, markup = build_wizard_step_view(wiz)
+                await safe_reply(update, context, text, markup)
+                return
+            await safe_reply(
+                update,
+                context,
+                f"⚠️ Enter a valid starting bid (min <code>${fmt(CONFIG['AUCTION_MIN_START_BID'])}</code>) or select a rarity button.",
+                kb([[btn("‹ Back", "wiz_back_3"), btn("✕ Cancel", "wiz_cancel")]]),
+            )
             return
 
-    # 2. One-shot input prompts (custom bid, add admin, set auction chat, broadcast)
-    prompt = rt().sessions.input_prompts.get(tid)
-    if prompt is not None and msg.text:
-        rt().sessions.input_prompts.pop(tid, None)
-        kind = prompt["kind"]
-        raw = msg.text.strip()
-        if kind == "custom_bid":
-            amt = is_valid_int_amount(raw)
-            if amt is None:
-                await safe_reply(update, context, "✕ Invalid bid amount.", kb([back_row(f"auc_view_{prompt['auction_id']}", "‹ Back to Lot")]))
-                return
-            ok, note = await _execute_auction_bid_flow(update, context, int(prompt["auction_id"]), amt)
-            await safe_reply(update, context, f"{'✅' if ok else '✕'} {esc(note)}", kb([back_row(f"auc_view_{prompt['auction_id']}", "‹ Back to Lot")]))
-            return
-        if kind == "add_admin" and rt().settings.is_owner(tid):
-            target = await rt().db.find_user_by_username(raw) if raw.startswith("@") else (await rt().db.find_user_by_id(raw) if raw.isdigit() else None)
-            if target:
-                adm = await rt().db.add_admin(target["telegram_id"], tid)
-            elif raw.isdigit() and raw != ANON_GROUP_ID:
-                adm = await rt().db.add_admin(raw, tid)
-            else:
-                await safe_reply(update, context, "✕ Send a valid numeric Telegram ID or registered @username.", kb([back_row("adm_admins", "‹ Back to Admins")]))
-                return
-            text, markup = build_admin_detail_view(adm)
-            await safe_reply(update, context, text, markup)
-            return
-        if kind == "set_auction_chat" and rt().settings.is_owner(tid):
-            if not (re.fullmatch(r"-?\d+", raw) or raw.startswith("@")):
-                await safe_reply(update, context, "✕ Send a valid chat ID (e.g. <code>-1001234567890</code>) or <code>@channel</code>.", kb([back_row("adm_home", "‹ Admin Panel")]))
-                return
-            await rt().db.set_auction_chat_id(raw)
-            await safe_reply(update, context, f"✅ Auction announcement chat updated to <code>{esc(raw)}</code>.", kb([back_row("adm_home", "‹ Admin Panel")]))
-            return
-        if kind == "broadcast" and await has_perm(tid, "notify"):
-            sent = await notify_opt_in_users(context.bot, f"{header('📨', 'Arena Announcement')}\n{MID_BAR}\n{esc(raw)}", kb([[btn("⌂ Open Arena", "act_home")]]))
-            await safe_reply(update, context, f"✅ Broadcast delivered to <b>{sent}</b> opted-in user(s).", kb([back_row("adm_home", "‹ Admin Panel")]))
-            return
-
-    # 3. Group message XP & daily quest progress
-    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and msg.text and not msg.text.startswith("/"):
+    # 3) Group chat passive message XP (rate-limited per user)
+    if update.effective_chat and update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         if rt().sessions.xp_limiter.allow(tid):
-            await rt().db.record_msg_xp(u)
+            await rt().db.record_msg_xp(user)
 
 
 # ============================================================================
-# 9. UNIFIED CALLBACK QUERY ROUTER
+# 9. CALLBACK ROUTER & INTERACTIVE SUB-HANDLERS
 # ============================================================================
 
-async def _resolve_duel_roll(update: Update, context: ContextTypes.DEFAULT_TYPE, duel: dict[str, Any], tid: str) -> None:
+async def _resolve_duel_roll(update: Update, context: ContextTypes.DEFAULT_TYPE, duel: dict[str, Any], roller_slot: int) -> None:
     query = update.callback_query
-    if duel["status"] != "playing":
-        await safe_answer(query, "This duel has already ended.", show_alert=True)
-        return
-    expected_id = duel["p1Id"] if duel["turn"] == 1 else duel["p2Id"]
-    if tid != expected_id:
-        expected_name = duel["p1Name"] if duel["turn"] == 1 else duel["p2Name"]
-        await safe_answer(query, f"Waiting for {trim_name(expected_name, 14)}'s turn.", show_alert=True)
-        return
-    if duel.get("rolling"):
-        await safe_answer(query, "Dice is already rolling…", show_alert=True)
+    if duel.get("rolling") or duel["status"] != "playing":
+        await safe_answer(query, "Wait for the current roll!")
         return
     duel["rolling"] = True
     duel["last_action_at"] = time.monotonic()
     await safe_answer(query, "Rolling dice…")
-    roll_kb = kb([[btn("🎲 Roll Dice", f"atk_roll_{duel['id']}")]])
+
     try:
-        dice_msg = await context.bot.send_dice(chat_id=duel["chatId"])
-        val = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
-        await asyncio.sleep(2.6)
-        if duel["status"] != "playing":
+        dice_msg = await with_retry(lambda: context.bot.send_dice(chat_id=duel["chatId"], emoji="🎲"))
+        val = int(dice_msg.dice.value) if dice_msg and dice_msg.dice else random.randint(1, 6)
+        await asyncio.sleep(3.0)
+
+        if roller_slot == 1:
+            duel["p1Roll"] = val
+            duel["turn"] = 2
+            markup = kb([[btn(f"🎲 {trim_name(duel['p2Name'], 12)}'s Turn", f"atk_roll_{duel['id']}")]])
+            await query.edit_message_text(text=build_attack_board(duel), parse_mode=ParseMode.HTML, reply_markup=markup)
             return
-        if duel["turn"] == 1:
-            duel["p1Roll"], duel["turn"], duel["last_action_at"] = val, 2, time.monotonic()
-            await with_retry(lambda: context.bot.edit_message_text(chat_id=duel["chatId"], message_id=duel["msgId"], text=build_attack_board(duel), parse_mode=ParseMode.HTML, reply_markup=roll_kb), retries=1)
-            return
-        p1_r, p2_r, cur_r = int(duel["p1Roll"] or 1), int(val), int(duel["round"])
-        if p1_r > p2_r:
+
+        r1, r2 = int(duel["p1Roll"] or 1), val
+        p1_s, p2_s = esc(trim_name(duel["p1Name"], 10)), esc(trim_name(duel["p2Name"], 10))
+        if r1 > r2:
             duel["p1Score"] += 1
-            duel["history"].append(f"<code>R{cur_r}</code> · <b>{p1_r}</b> vs {p2_r} → <b>{esc(trim_name(duel['p1Name'], 8))}</b>")
-        elif p2_r > p1_r:
+            duel["history"].append(f"<code>R{duel['round']}</code> · <b>{r1}</b>–{r2} ({p1_s} +1)")
+        elif r2 > r1:
             duel["p2Score"] += 1
-            duel["history"].append(f"<code>R{cur_r}</code> · {p1_r} vs <b>{p2_r}</b> → <b>{esc(trim_name(duel['p2Name'], 8))}</b>")
+            duel["history"].append(f"<code>R{duel['round']}</code> · {r1}–<b>{r2}</b> ({p2_s} +1)")
         else:
-            duel["history"].append(f"<code>R{cur_r}</code> · {p1_r} vs {p2_r} → <i>Tie</i>")
-        duel["p1Roll"], duel["last_action_at"] = None, time.monotonic()
-        if cur_r >= 5 and duel["p1Score"] != duel["p2Score"]:
+            duel["history"].append(f"<code>R{duel['round']}</code> · {r1}–{r2} (Draw)")
+
+        duel["p1Roll"] = None
+        duel["round"] += 1
+        duel["turn"] = 1
+
+        if duel["round"] > 5 and duel["p1Score"] != duel["p2Score"]:
             duel["status"] = "finished"
             rt().sessions.active_attacks.pop(duel["id"], None)
             p1_won = duel["p1Score"] > duel["p2Score"]
             w_id = duel["p1Id"] if p1_won else duel["p2Id"]
             l_id = duel["p2Id"] if p1_won else duel["p1Id"]
             w_name = duel["p1Name"] if p1_won else duel["p2Name"]
-            l_name = duel["p2Name"] if p1_won else duel["p1Name"]
-            w_refund = int(duel["p1Stake"] if p1_won else duel["p2Stake"])
-            stolen = int(duel["p2Stake"] if p1_won else duel["p1Stake"])
-            w_doc, l_doc = await rt().db.settle_attack_duel(w_id, l_id, w_refund, stolen)
-            end_txt = (
-                f"{header('🏆', 'Duel Victory')}\n{TOP_BAR}\n"
-                f"<b>{esc(trim_name(duel['p1Name'], 11))}</b> <code>[{duel['p1Score']}]</code> vs <code>[{duel['p2Score']}]</code> <b>{esc(trim_name(duel['p2Name'], 11))}</b>\n{MID_BAR}\n"
-                + "\n".join(duel["history"][-8:]) + f"\n{MID_BAR}\n"
-                f"👑 Winner · <b>{esc(trim_name(w_name, 14))}</b> (<code>+${fmt(stolen)}</code> · Bal <code>${fmt(w_doc['balance'])}</code>)\n"
-                f"💀 Loser  · <b>{esc(trim_name(l_name, 14))}</b> (<code>-${fmt(stolen)}</code> · Bal <code>${fmt(l_doc['balance'])}</code>)"
+            refund = duel["p1Stake"] if p1_won else duel["p2Stake"]
+            stolen = duel["p2Stake"] if p1_won else duel["p1Stake"]
+            w_u, _ = await rt().db.settle_attack_duel(w_id, l_id, refund, stolen)
+            final_text = (
+                f"{header('🏆', 'Attack Finished!')}\n{TOP_BAR}\n"
+                f"<b>{esc(trim_name(duel['p1Name'], 12))}</b> <code>[{duel['p1Score']}]</code> vs <code>[{duel['p2Score']}]</code> <b>{esc(trim_name(duel['p2Name'], 12))}</b>\n"
+                f"{MID_BAR}\n" + "\n".join(duel["history"][-6:]) + f"\n{MID_BAR}\n"
+                f"Winner · <b>{esc(trim_name(w_name, 16))}</b>\n"
+                f"Spoils · <b>+${fmt(stolen)}</b>  ·  New Bal · <code>${fmt(w_u['balance'])}</code>"
             )
-            await with_retry(lambda: context.bot.edit_message_text(chat_id=duel["chatId"], message_id=duel["msgId"], text=end_txt, parse_mode=ParseMode.HTML, reply_markup=kb([[btn("💰 Wallet", "act_bal"), btn("🏆 Rankings", "act_lb")]])), retries=1)
-            return
-        duel["round"], duel["turn"] = cur_r + 1, 1
-        await with_retry(lambda: context.bot.edit_message_text(chat_id=duel["chatId"], message_id=duel["msgId"], text=build_attack_board(duel), parse_mode=ParseMode.HTML, reply_markup=roll_kb), retries=1)
-    except Exception as exc:
-        rt().log.exception("Duel roll error: %s", exc)
+            await query.edit_message_text(text=final_text, parse_mode=ParseMode.HTML)
+        else:
+            markup = kb([[btn(f"🎲 {trim_name(duel['p1Name'], 12)}'s Turn", f"atk_roll_{duel['id']}")]])
+            await query.edit_message_text(text=build_attack_board(duel), parse_mode=ParseMode.HTML, reply_markup=markup)
     finally:
         duel["rolling"] = False
 
 
-async def _handle_wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> bool:
+async def _handle_wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
     query = update.callback_query
+    if not await has_perm(tid, "auction"):
+        await safe_answer(query, "Missing auction permission.", show_alert=True)
+        return
+
     if data == "wiz_start":
-        if not await has_perm(tid, "auction"):
-            await safe_answer(query, "Missing 'auction' permission.", show_alert=True)
-            return True
-        wiz = {"step": 1, "photo_file_id": None, "name": "", "anime": "Exclusive Drop", "card_id": "", "rarity": "Epic", "starting_bid": 10_000, "duration_key": "6h", "updated_at": time.monotonic()}
+        wiz: dict[str, Any] = {
+            "step": 1,
+            "photo_file_id": None,
+            "name": "",
+            "anime": "Exclusive Drop",
+            "card_id": "",
+            "rarity": "Epic",
+            "starting_bid": 10_000,
+            "duration_key": "6h",
+            "updated_at": time.monotonic(),
+        }
         rt().sessions.auction_wizards[tid] = wiz
         text, markup = build_wizard_step_view(wiz)
-        await safe_edit(update, context, text, markup, toast="Upload Step 1/4")
-        return True
+        await safe_edit(update, context, text, markup, "Step 1/4")
+        return
 
-    wiz = rt().sessions.auction_wizards.get(tid)
     if data == "wiz_cancel":
         rt().sessions.auction_wizards.pop(tid, None)
-        await safe_edit(update, context, f"{header('✕', 'Upload Cancelled')}\n{TOP_BAR}\n<i>Draft discarded. Nothing was published.</i>", kb([back_row("act_auction", "‹ Auction Hall")]), toast="Cancelled")
-        return True
+        await safe_edit(update, context, "✕ Auction upload cancelled.", kb([[btn("‹ Auctions", "act_auction"), btn("⌂ Menu", "act_home")]]), "Cancelled")
+        return
+
+    wiz = rt().sessions.auction_wizards.get(tid)
     if not wiz:
-        await safe_answer(query, "No active upload session. Start with /auction upload.", show_alert=True)
-        return True
+        await safe_answer(query, "Wizard expired. Start again!", show_alert=True)
+        return
     wiz["updated_at"] = time.monotonic()
 
-    m = re.fullmatch(r"wiz_back_([1-4])", data)
-    if m:
-        wiz["step"] = int(m.group(1))
+    if data.startswith("wiz_back_"):
+        wiz["step"] = max(1, min(4, int(data.split("_")[-1])))
         text, markup = build_wizard_step_view(wiz)
-        await safe_edit(update, context, text, markup, toast=f"Step {wiz['step']}/4")
-        return True
+        await safe_edit(update, context, text, markup, f"Step {wiz['step']}/4")
+        return
 
-    m = re.fullmatch(r"wiz_rar_(Rare|Epic|Legendary|Mythic)", data)
-    if m:
-        wiz["rarity"] = m.group(1)
+    if data.startswith("wiz_rar_"):
+        rar = data[len("wiz_rar_") :]
+        if rar in AUCTION_RARITIES:
+            wiz["rarity"] = rar
         text, markup = build_wizard_step_view(wiz)
-        await safe_edit(update, context, text, markup, toast=f"Rarity: {wiz['rarity']}")
-        return True
+        await safe_edit(update, context, text, markup, f"Rarity: {rar}")
+        return
 
-    m = re.fullmatch(r"wiz_dur_(1h|6h|24h|0)", data)
-    if m:
-        wiz["duration_key"] = m.group(1)
+    if data.startswith("wiz_dur_"):
+        dk = data[len("wiz_dur_") :]
+        if dk in DURATION_PRESETS:
+            wiz["duration_key"] = dk
         text, markup = build_wizard_step_view(wiz)
-        await safe_edit(update, context, text, markup, toast=f"Duration: {DURATION_PRESETS[m.group(1)][0]}")
-        return True
+        await safe_edit(update, context, text, markup, f"Duration: {DURATION_PRESETS[dk][0]}")
+        return
 
     if data == "wiz_preview":
+        if not wiz.get("photo_file_id") or not wiz.get("name") or not wiz.get("card_id"):
+            await safe_answer(query, "Complete steps 1–3 first.", show_alert=True)
+            return
         wiz["step"] = 5
         text, markup = build_wizard_step_view(wiz)
-        if wiz.get("photo_file_id"):
-            await safe_answer(query, "Generating preview…")
+        if query.message and isinstance(query.message, Message) and not query.message.photo:
             try:
-                await context.bot.send_photo(chat_id=update.effective_chat.id, photo=wiz["photo_file_id"], caption=text, parse_mode=ParseMode.HTML, reply_markup=markup)
-                return True
+                await with_retry(
+                    lambda: context.bot.send_photo(
+                        chat_id=update.effective_chat.id,
+                        photo=wiz["photo_file_id"],
+                        caption=text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                )
+                await safe_answer(query, "Preview ready")
+                return
             except Exception:
                 pass
-        await safe_edit(update, context, text, markup, toast="Preview ready")
-        return True
+        await safe_edit(update, context, text, markup, "Preview")
+        return
 
     if data == "wiz_publish":
-        if not await has_perm(tid, "auction"):
-            await safe_answer(query, "Missing 'auction' permission.", show_alert=True)
-            return True
         if not wiz.get("photo_file_id") or not wiz.get("name") or not wiz.get("card_id"):
-            await safe_answer(query, "Upload draft is incomplete.", show_alert=True)
-            return True
-        dur_sec = DURATION_PRESETS[wiz.get("duration_key", "6h")][1]
-        ends_ts = (time.time() + dur_sec) if dur_sec > 0 else 0.0
+            await safe_answer(query, "Incomplete upload wizard.", show_alert=True)
+            return
+        secs = DURATION_PRESETS[wiz.get("duration_key", "6h")][1]
+        ends_at_ts = (time.time() + secs) if secs > 0 else 0.0
         auc = await rt().db.create_auction(
-            card_id=wiz["card_id"], name=wiz["name"], anime=wiz["anime"],
-            rarity=wiz["rarity"], photo_file_id=wiz["photo_file_id"],
-            starting_bid=int(wiz["starting_bid"]), ends_at_ts=ends_ts, created_by=tid,
+            card_id=wiz["card_id"],
+            name=wiz["name"],
+            anime=wiz.get("anime") or "Exclusive Drop",
+            rarity=wiz.get("rarity") or "Epic",
+            photo_file_id=wiz["photo_file_id"],
+            starting_bid=int(wiz.get("starting_bid") or 10_000),
+            ends_at_ts=ends_at_ts,
+            created_by=tid,
         )
         rt().sessions.auction_wizards.pop(tid, None)
-        posted, post_info = await publish_auction_to_channel(context.bot, auc)
+        ch_ok, ch_info = await publish_auction_to_channel(context.bot, auc)
         notified = await notify_opt_in_users(
             context.bot,
-            f"{header('🔔', 'New Auction Live!')}\n{MID_BAR}\n"
-            f"<b>{esc(auc['card_name'])}</b> <code>[{esc(auc['card_id'])}]</code>\n"
-            f"├─ Rarity   · {format_card_rarity(auc['card_rarity'])}\n"
-            f"└─ Start Bid· <code>${fmt(auc['starting_bid'])}</code>",
-            kb([[btn(f"🔨 View Lot #{auc['id']}", f"auc_view_{auc['id']}")]]),
+            f"{header('🔔', 'New Card Auction Live!')}\n{MID_BAR}\n"
+            f"⬡ <b>{esc(auc['card_name'])}</b> <code>[{esc(auc['card_id'])}]</code>\n"
+            f"├─ Rarity    · {format_card_rarity(auc['card_rarity'])}\n"
+            f"├─ Start Bid · <code>${fmt(auc['starting_bid'])}</code>\n"
+            f"└─ Lot #     · <code>#{auc['id']}</code>",
+            kb([[btn(f"🟠 Bid on Lot #{auc['id']}", f"auc_view_{auc['id']}")]]),
             exclude_id=tid,
         )
-        channel_line = f"Posted to <code>{esc(post_info)}</code>" if posted else f"Skipped ({esc(post_info)})"
+        ch_line = f"Posted to <code>{esc(ch_info)}</code>" if ch_ok else f"Channel skipped ({esc(ch_info)})"
+        pub_title = f"Auction Lot #{auc['id']} Published!"
         await safe_edit(
-            update, context,
-            f"{header('🚀', 'Auction Published!')}\n{TOP_BAR}\n"
-            f"├─ Lot #   · <code>#{auc['id']}</code> · <b>{esc(auc['card_name'])}</b>\n"
-            f"├─ Channel · {channel_line}\n"
-            f"└─ Alerts  · Sent to <code>{notified}</code> opted-in player(s)",
-            kb([[btn(f"View Lot #{auc['id']}", f"auc_view_{auc['id']}")], back_row("act_auction", "‹ Auction Hall")]),
-            toast="Published!",
+            update,
+            context,
+            f"{header('✅', pub_title)}\n{TOP_BAR}\n"
+            f"├─ Card   · <b>{esc(auc['card_name'])}</b> <code>[{esc(auc['card_id'])}]</code>\n"
+            f"├─ Channel· {ch_line}\n"
+            f"└─ Alerts · Sent to <code>{notified}</code> player(s)",
+            kb([[btn(f"👁️ View Lot #{auc['id']}", f"auc_view_{auc['id']}"), btn("🔨 All Lots", "act_auction")], back_row("adm_home", "‹ Admin")]),
+            "Published!",
         )
-        return True
-    return False
 
 
-async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> bool:
+async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
     query = update.callback_query
     is_owner = rt().settings.is_owner(tid)
     if data == "adm_home":
-        if not (is_owner or any([await has_perm(tid, p) for p in ADMIN_PERMS])):
-            await safe_answer(query, "Authorized staff only.", show_alert=True)
-            return True
+        if not is_owner and not await has_perm(tid, "auction") and not await has_perm(tid, "notify") and not await has_perm(tid, "stats"):
+            await safe_answer(query, "Restricted access.", show_alert=True)
+            return
         text, markup = await build_admin_home_view(tid)
-        await safe_edit(update, context, text, markup)
-        return True
-    if data == "adm_stats":
-        if not await has_perm(tid, "stats"):
-            await safe_answer(query, "Missing 'stats' permission.", show_alert=True)
-            return True
-        st = await rt().db.get_admin_stats()
-        await safe_edit(
-            update, context,
-            f"{header('📊', 'SQLite 3 Diagnostics')}\n{TOP_BAR}\n"
-            f"├─ Size     · <code>{st['db_bytes'] / 1024:.1f} KB</code> (WAL)\n"
-            f"├─ Players  · <code>{st['users']:,}</code> · Admins · <code>{st['admins']}</code>\n"
-            f"├─ Guilds   · <code>{st['guilds']:,}</code> · Ledger · <code>{st['txns']:,}</code>\n"
-            f"├─ Cards    · <code>{st['catalog_cards']}</code> catalog · <code>{st['owned_copies']}</code> owned\n"
-            f"├─ Auctions · <code>{st['open_auctions']}</code> open\n"
-            f"└─ Supply   · <code>${fmt(st['total_balance'])}</code> · Vault <code>${fmt(st['vault'])}</code>",
-            kb([back_row("adm_home", "‹ Admin Panel")]),
-        )
-        return True
+        await safe_edit(update, context, text, markup, "Admin Panel")
+        return
+
     if data == "adm_lots":
         if not await has_perm(tid, "auction"):
-            await safe_answer(query, "Missing 'auction' permission.", show_alert=True)
-            return True
-        lots = await rt().db.get_open_auctions(limit=10)
-        rows = [[btn(f"#{l['id']} [{l['card_id']}] ${fmt(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")] for l in lots]
-        rows.append([btn("➕ Upload New Lot", "wiz_start")])
-        rows.append(back_row("adm_home", "‹ Admin Panel"))
-        body = "Select a live lot to manage, close, or cancel:" if lots else "<i>No open auctions right now.</i>"
-        await safe_edit(update, context, f"{header('🔨', 'Manage Auctions')}\n{TOP_BAR}\n{body}", kb(rows))
-        return True
+            await safe_answer(query, "Missing auction permission.", show_alert=True)
+            return
+        text, markup = await build_auction_hub_view(tid)
+        await safe_edit(update, context, text, markup, "Auction Lots")
+        return
+
+    if data == "adm_stats":
+        if not await has_perm(tid, "stats"):
+            await safe_answer(query, "Missing stats permission.", show_alert=True)
+            return
+        s = await rt().db.get_admin_stats()
+        text = (
+            f"{header('📊', 'SQLite 3 System Stats')}\n{TOP_BAR}\n"
+            f"├─ Players      · <code>{s['users']:,}</code>\n"
+            f"├─ Guilds       · <code>{s['guilds']:,}</code>\n"
+            f"├─ Catalog Cards· <code>{s['catalog_cards']:,}</code>\n"
+            f"├─ Cards Owned  · <code>{s['owned_cards']:,}</code>\n"
+            f"├─ Live Auctions· <code>{s['open_auctions']:,}</code>\n"
+            f"├─ Total Bids   · <code>{s['total_bids']:,}</code>\n"
+            f"├─ Ledger Rows  · <code>{s['transactions']:,}</code>\n"
+            f"├─ Economy Sum  · <code>${fmt(s['economy_total'])}</code>\n"
+            f"├─ Global Vault · <code>${fmt(s['vault'])}</code>\n"
+            f"└─ DB Size      · <code>{s['db_bytes'] / 1024:.1f} KB</code>"
+        )
+        await safe_edit(update, context, text, kb([back_row("adm_home", "‹ Back to Admin")]), "Stats updated")
+        return
+
     if data == "adm_broadcast":
         if not await has_perm(tid, "notify"):
-            await safe_answer(query, "Missing 'notify' permission.", show_alert=True)
-            return True
+            await safe_answer(query, "Missing notify permission.", show_alert=True)
+            return
         rt().sessions.input_prompts[tid] = {"kind": "broadcast", "created_at": time.monotonic()}
-        await safe_edit(update, context, f"{header('📨', 'Broadcast Alert')}\n{TOP_BAR}\nSend the announcement message you want to deliver to all opted-in players.", kb([[btn("✕ Cancel", "adm_cancel_prompt")]]))
-        return True
-    if data == "adm_cancel_prompt":
-        rt().sessions.input_prompts.pop(tid, None)
-        text, markup = await build_admin_home_view(tid)
-        await safe_edit(update, context, text, markup, toast="Cancelled")
-        return True
+        await safe_edit(update, context, f"{header('📨', 'Broadcast Alert')}\n{MID_BAR}\nSend your announcement text in chat (or type <code>cancel</code>).", kb([[btn("✕ Cancel", "adm_home")]]), "Waiting for message…")
+        return
 
-    # Owner-only admin management routes
+    # Owner-only actions below
     if not is_owner:
         await safe_answer(query, "Owner-only action.", show_alert=True)
-        return True
+        return
 
-    if data == "adm_tognotify":
-        nxt = await rt().db.toggle_notify_enabled()
-        text, markup = await build_admin_home_view(tid)
-        await safe_edit(update, context, text, markup, toast=f"Auto-alerts {'ON' if nxt else 'OFF'}")
-        return True
-    if data == "adm_setchat":
-        rt().sessions.input_prompts[tid] = {"kind": "set_auction_chat", "created_at": time.monotonic()}
-        await safe_edit(update, context, f"{header('📢', 'Set Auction Chat')}\n{TOP_BAR}\nSend the target group/channel ID (e.g. <code>-1001234567890</code>) or <code>@username</code>.", kb([[btn("✕ Cancel", "adm_cancel_prompt")]]))
-        return True
     if data == "adm_admins":
         text, markup = await build_admin_list_view()
-        await safe_edit(update, context, text, markup)
-        return True
-    if data == "adm_addprompt":
+        await safe_edit(update, context, text, markup, "Admins")
+    elif data == "adm_addprompt":
         rt().sessions.input_prompts[tid] = {"kind": "add_admin", "created_at": time.monotonic()}
-        await safe_edit(update, context, f"{header('➕', 'Add Bot Admin')}\n{TOP_BAR}\nSend the player's numeric Telegram ID or registered <code>@username</code>.", kb([[btn("✕ Cancel", "adm_cancel_prompt")]]))
-        return True
-    m = re.fullmatch(r"adm_edit_(\d+)", data)
-    if m:
-        adm = await rt().db.get_admin_record(m.group(1))
-        if not adm:
-            await safe_answer(query, "Admin not found.", show_alert=True)
-            return True
-        text, markup = build_admin_detail_view(adm)
-        await safe_edit(update, context, text, markup)
-        return True
-    m = re.fullmatch(r"adm_perm_(\d+)_(auction|gift|notify|stats)", data)
-    if m:
-        adm = await rt().db.toggle_admin_perm(m.group(1), m.group(2))
-        if not adm:
-            await safe_answer(query, "Admin not found.", show_alert=True)
-            return True
-        text, markup = build_admin_detail_view(adm)
-        await safe_edit(update, context, text, markup, toast=f"Toggled {m.group(2)}")
-        return True
-    m = re.fullmatch(r"adm_del_(\d+)", data)
-    if m:
-        await rt().db.remove_admin(m.group(1))
+        await safe_edit(update, context, f"{header('👮', 'Add Bot Admin')}\n{MID_BAR}\nSend the player's <code>@username</code> or numeric Telegram ID (or <code>cancel</code>).", kb([[btn("✕ Cancel", "adm_admins")]]), "Waiting for ID…")
+    elif data == "adm_setchat":
+        rt().sessions.input_prompts[tid] = {"kind": "set_auction_chat", "created_at": time.monotonic()}
+        await safe_edit(update, context, f"{header('📢', 'Set AUCTION_CHAT_ID')}\n{MID_BAR}\nSend the group/channel ID (e.g. <code>-1001234567890</code> or <code>@mychannel</code>), or <code>cancel</code>.", kb([[btn("✕ Cancel", "adm_home")]]), "Waiting for chat ID…")
+    elif data == "adm_tognotify":
+        nxt = await rt().db.toggle_notify_enabled()
+        text, markup = await build_admin_home_view(tid)
+        await safe_edit(update, context, text, markup, f"Global alerts: {'ON' if nxt else 'OFF'}")
+    elif data.startswith("adm_edit_"):
+        target_id = data[len("adm_edit_") :]
+        rec = await rt().db.get_admin_record(target_id)
+        if not rec:
+            await safe_answer(query, "Admin record not found.", show_alert=True)
+            return
+        text, markup = build_admin_detail_view(rec)
+        await safe_edit(update, context, text, markup, "Admin details")
+    elif data.startswith("adm_perm_"):
+        parts = data.split("_")
+        if len(parts) == 4:
+            target_id, perm = parts[2], parts[3]
+            rec = await rt().db.toggle_admin_perm(target_id, perm)
+            if rec:
+                text, markup = build_admin_detail_view(rec)
+                await safe_edit(update, context, text, markup, f"Toggled {perm}")
+                return
+        await safe_answer(query, "Could not update permission.", show_alert=True)
+    elif data.startswith("adm_del_"):
+        target_id = data[len("adm_del_") :]
+        await rt().db.remove_admin(target_id)
         text, markup = await build_admin_list_view()
-        await safe_edit(update, context, text, markup, toast="Admin removed")
-        return True
-    return False
+        await safe_edit(update, context, text, markup, "Admin removed")
 
 
-async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> bool:
+async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
     query = update.callback_query
+    is_mgr = await has_perm(tid, "auction")
+
     if data == "act_auction":
         text, markup = await build_auction_hub_view(tid)
-        await safe_edit(update, context, text, markup)
-        return True
+        await safe_edit(update, context, text, markup, "Auctions")
+        return
 
-    m = re.fullmatch(r"auc_view_(\d+)", data)
-    if m:
-        auc = await rt().db.get_auction(int(m.group(1)))
+    if data.startswith("auc_view_"):
+        lot_id = int(data.split("_")[-1])
+        auc = await rt().db.get_auction(lot_id)
         if not auc:
             await safe_answer(query, "Auction lot not found.", show_alert=True)
-            return True
-        can_manage = await has_perm(tid, "auction")
+            return
         caption = format_auction_caption(auc)
-        markup = build_auction_markup(auc, show_back=True, is_manager=can_manage)
+        markup = build_auction_markup(auc, show_back=True, is_manager=is_mgr)
         msg = query.message
         if auc.get("card_photo") and isinstance(msg, Message) and not msg.photo:
-            await safe_answer(query)
             try:
-                await context.bot.send_photo(chat_id=msg.chat_id, photo=auc["card_photo"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=markup)
-                return True
+                await with_retry(
+                    lambda: context.bot.send_photo(
+                        chat_id=update.effective_chat.id,
+                        photo=auc["card_photo"],
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                )
+                await safe_answer(query, f"Lot #{lot_id}")
+                return
             except Exception:
                 pass
-        await safe_edit(update, context, caption, markup)
-        return True
+        await safe_edit(update, context, caption, markup, f"Lot #{lot_id}")
+        return
 
-    m = re.fullmatch(r"auc_bid_(\d+)_(\d+)", data)
-    if m:
-        ok, note = await _execute_auction_bid_flow(update, context, int(m.group(1)), int(m.group(2)))
-        await safe_answer(query, note, show_alert=not ok)
-        auc = await rt().db.get_auction(int(m.group(1)))
-        if auc and ok:
-            can_manage = await has_perm(tid, "auction")
-            await safe_edit(update, context, format_auction_caption(auc), build_auction_markup(auc, show_back=True, is_manager=can_manage), toast=note)
-        return True
+    if data.startswith("auc_bid_"):
+        parts = data.split("_")
+        lot_id, amount = int(parts[2]), int(parts[3])
+        status, note, auc = await _execute_auction_bid_flow(context.bot, tid, lot_id, amount)
+        if status == "ok" and auc:
+            show_back = not (str(update.effective_chat.id) == str(auc.get("channel_chat_id")))
+            await safe_edit(
+                update,
+                context,
+                format_auction_caption(auc),
+                build_auction_markup(auc, show_back=show_back, is_manager=is_mgr and show_back),
+                note,
+            )
+        else:
+            await safe_answer(query, note, show_alert=True)
+        return
 
-    m = re.fullmatch(r"auc_cust_(\d+)", data)
-    if m:
-        rt().sessions.input_prompts[tid] = {"kind": "custom_bid", "auction_id": int(m.group(1)), "created_at": time.monotonic()}
-        await safe_answer(query, "Send your bid amount in chat.")
-        await safe_reply(update, context, f"💬 Send your custom bid amount for Lot <code>#{m.group(1)}</code>:", kb([[btn("✕ Cancel", "adm_cancel_prompt")]]))
-        return True
+    if data.startswith("auc_cust_"):
+        lot_id = int(data.split("_")[-1])
+        auc = await rt().db.get_auction(lot_id)
+        if not auc or auc["status"] != "open":
+            await safe_answer(query, "Lot is closed.", show_alert=True)
+            return
+        next_min = calc_next_min_bid(int(auc["current_bid"]), int(auc["starting_bid"]), int(auc["bid_count"]))
+        rt().sessions.input_prompts[tid] = {"kind": "custom_bid", "auction_id": lot_id, "created_at": time.monotonic()}
+        await safe_answer(query, "Type your bid in chat")
+        await safe_reply(
+            update,
+            context,
+            f"🟡 Enter your custom bid for Lot <code>#{lot_id}</code> (min <code>${fmt(next_min)}</code>), or type <code>cancel</code>.",
+            reply_to_msg=False,
+        )
+        return
 
-    m = re.fullmatch(r"auc_(close|cancel)_(\d+)", data)
-    if m:
-        if not await has_perm(tid, "auction"):
-            await safe_answer(query, "Missing 'auction' permission.", show_alert=True)
-            return True
-        is_cancel = m.group(1) == "cancel"
-        status, auc = await finalize_auction(context.bot, int(m.group(2)), cancel=is_cancel)
+    if data.startswith("auc_close_") or data.startswith("auc_cancel_"):
+        if not is_mgr:
+            await safe_answer(query, "Missing auction permission.", show_alert=True)
+            return
+        cancel = data.startswith("auc_cancel_")
+        lot_id = int(data.split("_")[-1])
+        status, auc = await finalize_auction(context.bot, lot_id, cancel=cancel)
         if not auc:
             await safe_answer(query, "Auction not found.", show_alert=True)
-            return True
-        await safe_edit(update, context, format_auction_caption(auc, closed_reason=status), build_auction_markup(auc, show_back=True), toast=f"Lot {status}")
-        return True
-    return False
+            return
+        await safe_edit(update, context, format_auction_caption(auc, closed_reason=status), build_auction_markup(auc, show_back=True, is_manager=False), f"Lot {status.upper()}")
 
 
-async def _handle_guild_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> bool:
+async def _handle_guild_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
     query = update.callback_query
     if data == "gld_noop":
         await safe_answer(query)
-        return True
-    m = re.fullmatch(r"gld_inv_(ok|no)_([A-Za-z0-9]+)", data)
-    if m:
-        action, inv_id = m.group(1), m.group(2)
-        rt().sessions.cleanup_invites()
+        return
+
+    if data == "act_guild":
+        u = await rt().db.find_user_by_id(tid)
+        g = await rt().db.get_guild(u["guild_id"]) if u else None
+        if g:
+            text, markup = build_guild_panel_view(g, tid)
+            await safe_edit(update, context, text, markup, "Guild")
+        else:
+            text = (
+                f"{header('🛡️', 'Guild Hall')}\n{TOP_BAR}\n"
+                "You are not in a guild yet.\n\n"
+                f"▸ Found one: <code>/guild create MyGuild</code>\n"
+                f"▸ Creation cost: <code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>\n"
+                f"▸ Max roster: <code>{CONFIG['GUILD_MAX_MEMBERS']}</code> players"
+            )
+            await safe_edit(update, context, text, kb([[btn("🏆 Guild Rankings", "lb_p_2")], back_row("act_home")]), "Guild Hall")
+        return
+
+    if data.startswith("gld_join_") or data.startswith("gld_decline_"):
+        inv_id = data.split("_", 2)[2]
         inv = rt().sessions.active_guild_invites.get(inv_id)
         if not inv:
-            await safe_edit(update, context, f"{header('⌛', 'Invite Expired')}\n<i>This guild invite is no longer active.</i>", toast="Expired")
-            return True
-        if inv["targetId"] != tid:
+            await safe_answer(query, "Invite expired.", show_alert=True)
+            return
+        if inv["target_id"] != tid:
             await safe_answer(query, "This invite is not for you.", show_alert=True)
-            return True
+            return
         rt().sessions.active_guild_invites.pop(inv_id, None)
-        if action == "no":
-            await safe_edit(update, context, f"{header('✕', 'Invite Declined')}\n<i>You declined the guild invite.</i>", toast="Declined")
-            return True
-        status, g = await rt().db.join_guild(int(inv["guildId"]), tid)
+        if data.startswith("gld_decline_"):
+            await safe_edit(update, context, "✕ Guild invitation declined.", kb([back_row("act_home")]), "Declined")
+            return
+        status, g = await rt().db.join_guild(inv["guild_id"], tid)
         if status == "ok" and g:
             text, markup = build_guild_panel_view(g, tid)
-            await safe_edit(update, context, text, markup, toast="Joined guild!")
+            await safe_edit(update, context, text, markup, f"Joined {g['name']}!")
         else:
-            msgs = {"missing": "Guild no longer exists.", "already_in_guild": "You are already in a guild.", "full": "Guild is full."}
-            await safe_edit(update, context, f"✕ {msgs.get(status, 'Join failed.')}", toast="Failed")
-        return True
+            await safe_answer(query, f"Could not join ({status}).", show_alert=True)
+        return
 
-    m = re.fullmatch(r"gld_panel_(\d+)", data)
-    if m:
-        g = await rt().db.get_guild(int(m.group(1)))
-        if not g or not any(mem["telegram_id"] == tid for mem in g["members"]):
-            await safe_answer(query, "You are not a member of this guild.", show_alert=True)
-            return True
+    parts = data.split("_")
+    action = parts[1]
+    gid = int(parts[2])
+
+    if action == "panel":
+        g = await rt().db.get_guild(gid)
+        if not g:
+            await safe_answer(query, "Guild no longer exists.", show_alert=True)
+            return
         text, markup = build_guild_panel_view(g, tid)
-        await safe_edit(update, context, text, markup)
-        return True
-
-    m = re.fullmatch(r"gld_titles_(\d+)", data)
-    if m:
-        g = await rt().db.get_guild(int(m.group(1)))
-        if not g or not any(mem["telegram_id"] == tid for mem in g["members"]):
-            await safe_answer(query, "Not a guild member.", show_alert=True)
-            return True
-        text, markup = build_guild_titles_view(g, tid)
-        await safe_edit(update, context, text, markup)
-        return True
-
-    m = re.fullmatch(r"gld_(buytitle|settitle)_(\d+)_(GT[1-4])", data)
-    if m:
-        op, gid, title_id = m.group(1), int(m.group(2)), m.group(3)
-        t_obj = find_guild_title(title_id)
-        if op == "buytitle":
-            status, g = await rt().db.buy_guild_title(tid, gid, t_obj)
-            if status in ("ok", "owned") and g:
-                text, markup = build_guild_titles_view(g, tid)
-                await safe_edit(update, context, text, markup, toast=f"{'Unlocked' if status == 'ok' else 'Owned'} {t_obj['name']}")
-            elif status == "balance":
-                await safe_answer(query, f"Requires ${fmt(t_obj['price'])}.", show_alert=True)
-            else:
-                await safe_answer(query, "Only the Guild Leader can buy titles.", show_alert=True)
+        await safe_edit(update, context, text, markup, "Guild")
+    elif action == "titles":
+        g = await rt().db.get_guild(gid)
+        if g:
+            text, markup = build_guild_titles_view(g, tid)
+            await safe_edit(update, context, text, markup, "Guild Titles")
+    elif action == "roles":
+        g = await rt().db.get_guild(gid)
+        if g and g["leader_id"] == tid:
+            text, markup = build_guild_roles_view(g, int(parts[3]))
+            await safe_edit(update, context, text, markup, "Roles")
         else:
-            status, g = await rt().db.set_guild_title(tid, gid, title_id)
-            if status == "ok" and g:
-                text, markup = build_guild_titles_view(g, tid)
-                await safe_edit(update, context, text, markup, toast=f"Equipped {t_obj['name']}")
-            else:
-                await safe_answer(query, "Unlock this title first or ask the Leader.", show_alert=True)
-        return True
-
-    m = re.fullmatch(r"gld_roles_(\d+)_(\d+)", data)
-    if m:
-        g = await rt().db.get_guild(int(m.group(1)))
-        if not g or g["leader_id"] != tid:
-            await safe_answer(query, "Only the Guild Leader can manage roles.", show_alert=True)
-            return True
-        text, markup = build_guild_roles_view(g, int(m.group(2)))
-        await safe_edit(update, context, text, markup)
-        return True
-
-    m = re.fullmatch(r"gld_vice_(\d+)_(\d+)_(\d+)", data)
-    if m:
-        status, g = await rt().db.toggle_vice(tid, int(m.group(1)), m.group(2))
-        if status in ("vice", "member") and g:
-            text, markup = build_guild_roles_view(g, int(m.group(3)))
-            await safe_edit(update, context, text, markup, toast=f"Role → {status}")
+            await safe_answer(query, "Leader only.", show_alert=True)
+    elif action == "leave":
+        status, gname = await rt().db.leave_guild(tid)
+        await safe_edit(update, context, f"🛡️ You left <b>{esc(gname)}</b>." if status != "none" else "Not in a guild.", kb([back_row("act_home")]), "Left guild")
+    elif action == "disband":
+        status, gname = await rt().db.disband_guild(tid, gid)
+        if status == "ok":
+            await safe_edit(update, context, f"🛡️ Guild <b>{esc(gname)}</b> disbanded.", kb([back_row("act_home")]), "Disbanded")
         else:
-            await safe_answer(query, "Action not allowed.", show_alert=True)
-        return True
-
-    m = re.fullmatch(r"gld_lead_(\d+)_(\d+)", data)
-    if m:
-        status, g = await rt().db.transfer_leader(tid, int(m.group(1)), m.group(2))
+            await safe_answer(query, "Leader only.", show_alert=True)
+    elif action == "buytitle":
+        title_obj = find_guild_title(parts[3])
+        status, g = await rt().db.buy_guild_title(tid, gid, title_obj)
+        if status in ("ok", "owned") and g:
+            text, markup = build_guild_titles_view(g, tid)
+            await safe_edit(update, context, text, markup, "Unlocked!" if status == "ok" else "Already owned")
+        else:
+            await safe_answer(query, f"Failed: {status}", show_alert=True)
+    elif action == "settitle":
+        status, g = await rt().db.set_guild_title(tid, gid, parts[3])
+        if status == "ok" and g:
+            text, markup = build_guild_titles_view(g, tid)
+            await safe_edit(update, context, text, markup, "Title equipped")
+        else:
+            await safe_answer(query, f"Failed: {status}", show_alert=True)
+    elif action == "vice":
+        status, g = await rt().db.toggle_vice(tid, gid, parts[3])
+        if g:
+            text, markup = build_guild_roles_view(g, int(parts[4]))
+            await safe_edit(update, context, text, markup, f"Role: {status}")
+        else:
+            await safe_answer(query, "Leader only.", show_alert=True)
+    elif action == "lead":
+        status, g = await rt().db.transfer_leader(tid, gid, parts[3])
         if status == "ok" and g:
             text, markup = build_guild_panel_view(g, tid)
-            await safe_edit(update, context, text, markup, toast="Leadership transferred!")
+            await safe_edit(update, context, text, markup, "Leadership transferred")
         else:
-            await safe_answer(query, "Transfer failed.", show_alert=True)
-        return True
-
-    m = re.fullmatch(r"gld_kick_(\d+)_(\d+)_(\d+)", data)
-    if m:
-        status, g = await rt().db.kick_member(tid, int(m.group(1)), m.group(2))
+            await safe_answer(query, "Leader only.", show_alert=True)
+    elif action == "kick":
+        status, g = await rt().db.kick_member(tid, gid, parts[3])
         if status == "ok" and g:
-            text, markup = build_guild_roles_view(g, int(m.group(3)))
-            await safe_edit(update, context, text, markup, toast="Member removed")
+            text, markup = build_guild_roles_view(g, int(parts[4]))
+            await safe_edit(update, context, text, markup, "Member removed")
         else:
-            await safe_answer(query, "Kick failed.", show_alert=True)
-        return True
-
-    m = re.fullmatch(r"gld_leave_(\d+)", data)
-    if m:
-        status, gname = await rt().db.leave_guild(tid)
-        await safe_edit(update, context, f"🗑️ <b>{esc(gname)}</b> disbanded." if status == "disbanded" else f"🚪 Left <b>{esc(gname)}</b>.", kb([back_row("act_home")]), toast="Updated")
-        return True
-
-    m = re.fullmatch(r"gld_disband_(\d+)", data)
-    if m:
-        status, gname = await rt().db.disband_guild(tid, int(m.group(1)))
-        if status == "ok":
-            await safe_edit(update, context, f"🗑️ <b>{esc(gname)}</b> has been disbanded.", kb([back_row("act_home")]), toast="Disbanded")
-        else:
-            await safe_answer(query, "Only the Guild Leader can disband.", show_alert=True)
-        return True
-    return False
+            await safe_answer(query, "Leader only.", show_alert=True)
 
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Master inline callback router."""
-    query, user = update.callback_query, update.effective_user
-    if query is None or user is None or not query.data:
+    """Central inline button router with complete callback parity."""
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not query.data or not user or is_anonymous_group_actor(user):
         return
-    if is_anonymous_group_actor(user):
-        await safe_answer(query, "Buttons are disabled in anonymous admin mode.", show_alert=True)
-        return
-    data, tid = query.data, str(user.id)
+    data = query.data
     u = await rt().db.get_user(user)
+    tid = u["telegram_id"]
 
-    if data == "act_home" or re.fullmatch(r"ref_start_(\d+)", data):
+    # 1) Core Navigation & Profile
+    if data == "act_home":
         text, markup = await build_home_view(u, context.bot.username)
-        await safe_edit(update, context, text, markup)
-        return
-    if data == "act_rank":
+        await safe_edit(update, context, text, markup, "Home")
+    elif data == "act_rank":
         text, markup = await build_rank_view(tid)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"ref_rank_(\d+)", data)
-    if m:
-        text, markup = await build_rank_view(m.group(1))
-        await safe_edit(update, context, text, markup)
-        return
-    if data == "act_bal":
+        await safe_edit(update, context, text, markup, "Profile")
+    elif data.startswith("ref_rank_"):
+        target_id = data[len("ref_rank_") :]
+        text, markup = await build_rank_view(target_id)
+        await safe_edit(update, context, text, markup, "Refreshed")
+    elif data == "act_bal":
         text, markup = await build_wallet_view(tid)
-        await safe_edit(update, context, text, markup)
-        return
-    if data == "act_history":
+        await safe_edit(update, context, text, markup, "Wallet")
+    elif data == "act_history":
         text, markup = await build_history_view(tid, u["name"])
-        await safe_edit(update, context, text, markup)
-        return
-    if data == "act_quests":
-        text, markup = await build_quests_view(tid)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"qst_claim_(q_[a-z]+)", data)
-    if m:
-        status, q, _ = await rt().db.claim_quest(tid, m.group(1))
-        toast = f"Claimed +${fmt(q['reward_coins'])}!" if (status == "ok" and q) else f"Quest {status}"
-        text, markup = await build_quests_view(tid)
-        await safe_edit(update, context, text, markup, toast=toast)
-        return
-    if data == "act_toggle_notify":
-        enabled = await rt().db.toggle_user_notify(tid)
-        u["notify_opt_in"] = 1 if enabled else 0
+        await safe_edit(update, context, text, markup, "Ledger")
+    elif data == "act_toggle_notify":
+        nxt = await rt().db.toggle_user_notify(tid)
+        u["notify_opt_in"] = 1 if nxt else 0
         text, markup = await build_home_view(u, context.bot.username)
-        await safe_edit(update, context, text, markup, toast=f"Alerts {'ON' if enabled else 'OFF'}")
-        return
-    if data == "act_checkin":
-        ok, text, markup, next_in = await _do_checkin(user)
-        await safe_edit(update, context, text, markup, toast="Check-in claimed!" if ok else f"Next in {next_in}")
-        return
-    if data == "act_lb":
+        await safe_edit(update, context, text, markup, f"Alerts: {'ON' if nxt else 'OFF'}")
+    elif data == "act_checkin":
+        await _do_checkin(update, context, edit=True)
+
+    # 2) Leaderboard (4 Pages incl. Top 3 By Title) & Guide (4 Pages)
+    elif data == "act_lb":
         text, markup = await build_leaderboard_view(1, tid)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"lb_p_([123])", data)
-    if m:
-        text, markup = await build_leaderboard_view(int(m.group(1)), tid)
-        await safe_edit(update, context, text, markup)
-        return
-    if data == "act_guide":
+        await safe_edit(update, context, text, markup, "Rankings")
+    elif data.startswith("lb_p_"):
+        text, markup = await build_leaderboard_view(int(data.split("_")[-1]), tid)
+        await safe_edit(update, context, text, markup, "Rankings")
+    elif data == "act_guide":
         text, markup = build_guide_view(1)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"gd_p_([1234])", data)
-    if m:
-        text, markup = build_guide_view(int(m.group(1)))
-        await safe_edit(update, context, text, markup)
-        return
+        await safe_edit(update, context, text, markup, "Guide")
+    elif data.startswith("gd_p_"):
+        text, markup = build_guide_view(int(data.split("_")[-1]))
+        await safe_edit(update, context, text, markup, "Guide")
 
-    # Cards collection & Card Info
-    m = re.fullmatch(r"act_cards_(ALL|Common|Rare|Epic|Legendary|Mythic)_(\d+)", data)
-    if m:
-        text, markup = await build_cards_view(tid, u["name"], rarity=m.group(1), page=int(m.group(2)), back_to="act_home", cb_prefix="act_cards")
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"rcards_(\d+)_(ALL|Common|Rare|Epic|Legendary|Mythic)_(\d+)", data)
-    if m:
-        target_id = m.group(1)
-        t_doc = await rt().db.find_user_by_id(target_id) or u
-        text, markup = await build_cards_view(target_id, t_doc["name"], rarity=m.group(2), page=int(m.group(3)), back_to=f"ref_rank_{target_id}", cb_prefix=f"rcards_{target_id}")
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"cinfo_([A-Za-z0-9_-]+)", data)
-    if m:
-        await safe_answer(query)
-        await send_card_info_msg(update, context, m.group(1))
-        return
+    # 3) Cards Collection & Artwork Details
+    elif data.startswith("act_cards_"):
+        parts = data.split("_")
+        rarity, page = parts[2], int(parts[3])
+        text, markup = await build_cards_view(tid, u["name"], rarity, page, back_to="act_home", cb_prefix="act_cards")
+        await safe_edit(update, context, text, markup, f"Cards · {rarity}")
+    elif data.startswith("rcards_"):
+        parts = data.split("_")
+        target_id, rarity, page = parts[1], parts[2], int(parts[3])
+        target = await rt().db.find_user_by_id(target_id) or u
+        text, markup = await build_cards_view(target["telegram_id"], target["name"], rarity, page, back_to=f"ref_rank_{target_id}", cb_prefix=f"rcards_{target_id}")
+        await safe_edit(update, context, text, markup, f"Cards · {rarity}")
+    elif data.startswith("cinfo_"):
+        cid = data[len("cinfo_") :]
+        await safe_answer(query, f"Card {cid}")
+        await send_card_info_msg(update, context, cid)
 
-    # Expanded Store (7 categories + equip + crates)
-    if data in ("act_store", "st_home"):
+    # 4) 6-Category Store (Titles, Frames, Auras, Artifacts, Passes, Crates)
+    elif data in ("act_store", "st_home"):
         text, markup = build_store_home_view(u)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"st_cat_(titles|frames|auras|artifacts|passes|boosters|crates)", data)
-    if m:
-        text, markup = build_store_cat_view(m.group(1), u)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"st_itm_(titles|frames|auras|artifacts|passes|boosters|crates)_([A-Z]\d+)", data)
-    if m:
-        text, markup = build_store_item_view(m.group(1), m.group(2), u)
-        await safe_edit(update, context, text, markup)
-        return
-    m = re.fullmatch(r"st_eq_(titles|frames|auras)_([A-Z]\d+)", data)
-    if m:
-        updated = await rt().db.equip_cosmetic(tid, m.group(1), m.group(2))
+        await safe_edit(update, context, text, markup, "Store")
+    elif data.startswith("st_cat_"):
+        cat_key = data[len("st_cat_") :]
+        text, markup = build_store_cat_view(cat_key, u)
+        await safe_edit(update, context, text, markup, STORE_CATEGORIES.get(cat_key, {}).get("title", "Store"))
+    elif data.startswith("st_itm_"):
+        _, _, cat_key, item_id = data.split("_", 3)
+        text, markup = build_store_item_view(cat_key, item_id, u)
+        await safe_edit(update, context, text, markup, "Item details")
+    elif data.startswith("st_eq_"):
+        _, _, cat_key, item_id = data.split("_", 3)
+        updated = await rt().db.equip_cosmetic(tid, cat_key, item_id)
         if updated:
-            text, markup = build_store_item_view(m.group(1), m.group(2), updated)
-            await safe_edit(update, context, text, markup, toast="Equipped!")
+            text, markup = build_store_item_view(cat_key, item_id, updated)
+            await safe_edit(update, context, text, markup, "Equipped!")
         else:
-            await safe_answer(query, "You do not own this item yet.", show_alert=True)
-        return
-    m = re.fullmatch(r"st_buy_(titles|frames|auras|artifacts|passes|boosters|crates)_([A-Z]\d+)", data)
-    if m:
-        cat_key, item_id = m.group(1), m.group(2)
+            await safe_answer(query, "You do not own this item.", show_alert=True)
+    elif data.startswith("st_buy_"):
+        _, _, cat_key, item_id = data.split("_", 3)
         item = find_store_item(cat_key, item_id)
         if not item:
             await safe_answer(query, "Item not found.", show_alert=True)
@@ -4695,338 +4556,330 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         status, updated = await rt().db.buy_store_item(tid, cat_key, item)
         if status == "ok" and updated:
             text, markup = build_store_item_view(cat_key, item_id, updated)
-            await safe_edit(update, context, text, markup, toast=f"Purchased {item['name']}!")
-        elif status == "owned" and updated:
-            text, markup = build_store_item_view(cat_key, item_id, updated)
-            await safe_edit(update, context, text, markup, toast="Already owned")
-        elif status == "balance":
-            await safe_answer(query, f"Low balance! Requires ${fmt(item['price'])}.", show_alert=True)
+            await safe_edit(update, context, text, markup, f"Purchased {item['name']}!")
+        elif status == "already_owned":
+            await safe_answer(query, "You already own this item.", show_alert=True)
         else:
-            await safe_answer(query, "Purchase failed.", show_alert=True)
-        return
-    m = re.fullmatch(r"st_open_(K0[1-3])", data)
-    if m:
-        status, reward, updated = await rt().db.open_crate(tid, m.group(1))
+            await safe_answer(query, f"Need ${fmt(item['price'])}.", show_alert=True)
+    elif data.startswith("st_open_"):
+        crate_id = data[len("st_open_") :]
+        status, result, updated = await rt().db.open_crate(tid, crate_id)
         if status != "ok" or not updated:
-            await safe_answer(query, "You have no unopened crates of this type.", show_alert=True)
+            await safe_answer(query, "No unopened crate left!", show_alert=True)
             return
-        qty_left = updated.get("inventory", {}).get(m.group(1), 0)
-        rows = [[btn(f"🎲 Open Another ({qty_left})", f"st_open_{m.group(1)}")]] if qty_left > 0 else []
-        rows.append([btn("🃏 My Cards", "act_cards_ALL_0"), btn("‹ Crates", "st_cat_crates")])
-        await safe_edit(
-            update, context,
-            f"{header('🎁', 'Crate Opened!')}\n{TOP_BAR}\n"
-            f"Reward · <b>{esc(reward['label'])}</b>\n"
-            f"Balance · <code>${fmt(updated['balance'])}</code>",
-            kb(rows), toast="Crate opened!",
-        )
-        return
-
-    # Wizard, Admin & Auctions
-    if data.startswith("wiz_") and await _handle_wizard_callback(update, context, data, tid):
-        return
-    if data.startswith("adm_") and await _handle_admin_callback(update, context, data, tid):
-        return
-    if (data == "act_auction" or data.startswith("auc_")) and await _handle_auction_callback(update, context, data, tid):
-        return
-
-    # Games: Jackpot, Quiz, Mines, PvP Duels
-    m = re.fullmatch(r"jp_again_(\d+)", data)
-    if m:
-        if m.group(1) != tid:
-            await safe_answer(query, "Use /jackpot to spin your own reels.", show_alert=True)
-            return
-        await run_jackpot_spin(update, context)
-        return
-    m = re.fullmatch(r"qz_ans_([A-Za-z0-9]+)_(\d)", data)
-    if m:
-        qz_id, chosen = m.group(1), int(m.group(2))
-        qz = rt().sessions.active_quizzes.get(qz_id)
-        if not qz or qz["answered"]:
-            await safe_answer(query, "This quiz has already ended.", show_alert=True)
-            return
-        if qz["userId"] != tid:
-            await safe_answer(query, "That is not your quiz.", show_alert=True)
-            return
-        qz["answered"] = True
-        rt().sessions.active_quizzes.pop(qz_id, None)
-        is_right = chosen == qz["correctIndex"]
-        final, charm = await rt().db.settle_quiz(tid, qz["bet"], qz["payout"], is_right, qz["mode"])
-        charm_txt = f"\n🍀 Fortune Charm: <code>+${fmt(charm)}</code>" if charm else ""
+        inv_left = updated.get("inventory", {}).get(crate_id, 0)
+        crate_item = find_store_item("crates", crate_id)
+        crate_name = crate_item["name"] if crate_item else crate_id
         text = (
-            f"{header('✅', 'Correct Answer!')}\n{TOP_BAR}\nAnswer · <b>{esc(qz['correctText'])}</b>\nPayout · <code>+${fmt(qz['payout'])}</code> ({qz['mult']}x){charm_txt}\nBalance · <code>${fmt(final['balance'])}</code>"
-            if is_right else
-            f"{header('✕', 'Wrong Answer')}\n{TOP_BAR}\nCorrect · <b>{esc(qz['correctText'])}</b>\nLost · <code>-${fmt(qz['bet'])}</code> (to vault)\nBalance · <code>${fmt(final['balance'])}</code>"
+            f"{header('🎁', f'{crate_name} Opened!')}\n{TOP_BAR}\n"
+            f"Reward · <b>{esc(result['label'])}</b>\n"
+            f"Balance· <code>${fmt(updated['balance'])}</code>"
         )
-        await safe_edit(update, context, text, kb([[btn("💰 Wallet", "act_bal"), btn("📜 Quests", "act_quests")]]), toast="Correct!" if is_right else "Wrong!")
-        return
+        rows = []
+        if inv_left > 0:
+            rows.append([btn(f"🟣 Open Another ({inv_left} left)", f"st_open_{crate_id}")])
+        rows.append([btn("🃏 My Cards", "act_cards_ALL_0"), btn("‹ Crates", "st_cat_crates")])
+        await safe_edit(update, context, text, kb(rows), result["label"])
 
-    m = re.fullmatch(r"bid_c_([A-Za-z0-9]+)_(\d)", data)
-    if m:
-        game_id, cell = m.group(1), int(m.group(2))
-        game = rt().sessions.active_mines.get(game_id)
-        if not game or not game["active"]:
-            await safe_answer(query, "Game already finished.", show_alert=True)
+    # 5) 4-Step Auction Wizard, Admin Panel, Auctions, Guilds
+    elif data.startswith("wiz_"):
+        await _handle_wizard_callback(update, context, data, tid)
+    elif data.startswith("adm_"):
+        await _handle_admin_callback(update, context, data, tid)
+    elif data == "act_auction" or data.startswith("auc_"):
+        await _handle_auction_callback(update, context, data, tid)
+    elif data == "act_guild" or data.startswith("gld_"):
+        await _handle_guild_callback(update, context, data, tid)
+
+    # 6) Mini-Games: Jackpot, Quiz, Mines (/bid), Attack, Transfers
+    elif data.startswith("jp_again_"):
+        owner_id = data[len("jp_again_") :]
+        if tid != owner_id:
+            await safe_answer(query, "Start your own spin with /jackpot!", show_alert=True)
             return
-        if game["userId"] != tid:
-            await safe_answer(query, "Not your Mines board.", show_alert=True)
+        await run_jackpot_spin(update, context, edit=True)
+
+    elif data.startswith("qz_ans_"):
+        _, _, qid, idx_s = data.split("_")
+        qobj = rt().sessions.active_quizzes.get(qid)
+        if not qobj:
+            await safe_answer(query, "Quiz expired.", show_alert=True)
             return
-        if game.get("busy") or cell in game["opened"]:
-            await safe_answer(query)
+        if qobj["uid"] != tid:
+            await safe_answer(query, "This question belongs to another player!", show_alert=True)
             return
-        game["busy"] = True
-        try:
-            if cell in game["bombs"]:
-                game["active"] = False
-                rt().sessions.active_mines.pop(game_id, None)
-                final, _ = await rt().db.settle_bid(tid, game["bet"], 0, False, calc_bid_multiplier(game), game["modeKey"])
-                board_txt, markup = build_mine_board(game, reveal=True)
-                await safe_edit(update, context, f"{board_txt}\n{MID_BAR}\n💥 <b>BOOM!</b> Lost <code>-${fmt(game['bet'])}</code> · Bal <code>${fmt(final['balance'])}</code>", markup, toast="Hit a bomb!")
+        rt().sessions.active_quizzes.pop(qid, None)
+        pick = int(idx_s)
+        is_right = pick == qobj["ans"]
+        payout = qobj["bet"] * qobj["mult"] if is_right else 0
+        updated = await rt().db.settle_quiz(tid, qobj["bet"], payout, is_right, qobj["mode"])
+        correct_txt = qobj["options"][qobj["ans"]]
+        text = (
+            f"{header('✅' if is_right else '❌', 'Correct Answer!' if is_right else 'Wrong Answer')}\n{TOP_BAR}\n"
+            f"<b>{esc(qobj['q'])}</b>\n"
+            f"├─ Answer  · <b>{esc(correct_txt)}</b>\n"
+            f"├─ Result  · <code>{'+$' + fmt(payout - qobj['bet']) if is_right else '-$' + fmt(qobj['bet'])}</code>\n"
+            f"└─ Balance · <code>${fmt(updated['balance'])}</code>"
+        )
+        await safe_edit(update, context, text, kb([back_row("act_home")]), "Correct!" if is_right else "Wrong!")
+
+    elif data.startswith("bid_c_") or data.startswith("bid_out_"):
+        parts = data.split("_")
+        gid = parts[2]
+        game = rt().sessions.active_mines.get(gid)
+        if not game or game.get("finished"):
+            await safe_answer(query, "Mines board already closed.", show_alert=True)
+            return
+        if game["uid"] != tid:
+            await safe_answer(query, "Start your own board with /bid!", show_alert=True)
+            return
+        if data.startswith("bid_out_"):
+            if not game["opened"]:
+                await safe_answer(query, "Reveal at least 1 gem before cashing out!", show_alert=True)
                 return
-            game["opened"].append(cell)
-            if len(game["opened"]) >= game["safeTotal"]:
-                game["active"] = False
-                rt().sessions.active_mines.pop(game_id, None)
-                mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
-                final, charm = await rt().db.settle_bid(tid, game["bet"], payout, True, mult, game["modeKey"])
-                board_txt, markup = build_mine_board(game, reveal=True)
-                extra = f" (+${fmt(charm)} charm)" if charm else ""
-                await safe_edit(update, context, f"{board_txt}\n{MID_BAR}\n🏆 <b>CLEARED!</b> Won <code>+${fmt(payout)}</code>{extra} · Bal <code>${fmt(final['balance'])}</code>", markup, toast="Board cleared!")
-                return
-            board_txt, markup = build_mine_board(game, reveal=False)
-            await safe_edit(update, context, board_txt, markup, toast=f"Safe! {calc_bid_multiplier(game):.1f}×")
-        finally:
-            game["busy"] = False
-        return
+            game["finished"] = True
+            rt().sessions.active_mines.pop(gid, None)
+            mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
+            updated = await rt().db.settle_bid(tid, game["bet"], payout, True, mult, game["mode"])
+            text, markup = build_mine_board(game, reveal=True)
+            text += f"\n{MID_BAR}\n🏆 <b>Cashed Out!</b> +<code>${fmt(payout - game['bet'])}</code> · Bal <code>${fmt(updated['balance'])}</code>"
+            await safe_edit(update, context, text, markup, f"Cashed out ${fmt(payout)}!")
+            return
 
-    m = re.fullmatch(r"bid_out_([A-Za-z0-9]+)", data)
-    if m:
-        game_id = m.group(1)
-        game = rt().sessions.active_mines.get(game_id)
-        if not game or not game["active"] or game["userId"] != tid:
-            await safe_answer(query, "No active game to cash out.", show_alert=True)
+        cell = int(parts[3])
+        if cell in game["opened"]:
+            await safe_answer(query, "Already opened.")
             return
-        if not game["opened"]:
-            await safe_answer(query, "Reveal at least 1 safe gem before cashing out.", show_alert=True)
+        if cell in game["bombs"]:
+            game["finished"] = True
+            rt().sessions.active_mines.pop(gid, None)
+            updated = await rt().db.settle_bid(tid, game["bet"], 0, False, 0.0, game["mode"])
+            text, markup = build_mine_board(game, reveal=True)
+            text += f"\n{MID_BAR}\n💥 <b>BOOM!</b> Lost <code>${fmt(game['bet'])}</code> · Bal <code>${fmt(updated['balance'])}</code>"
+            await safe_edit(update, context, text, markup, "Hit a bomb!")
             return
-        game["active"] = False
-        rt().sessions.active_mines.pop(game_id, None)
-        mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
-        final, charm = await rt().db.settle_bid(tid, game["bet"], payout, True, mult, game["modeKey"])
-        board_txt, markup = build_mine_board(game, reveal=True)
-        extra = f" (+${fmt(charm)} charm)" if charm else ""
-        await safe_edit(update, context, f"{board_txt}\n{MID_BAR}\n💸 <b>CASHED OUT!</b> <code>+${fmt(payout)}</code> ({mult:.1f}x){extra} · Bal <code>${fmt(final['balance'])}</code>", markup, toast=f"Cashed out ${fmt(payout)}!")
-        return
+        game["opened"].add(cell)
+        if len(game["opened"]) >= game["safeTotal"]:
+            game["finished"] = True
+            rt().sessions.active_mines.pop(gid, None)
+            mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
+            updated = await rt().db.settle_bid(tid, game["bet"], payout, True, mult, game["mode"])
+            text, markup = build_mine_board(game, reveal=True)
+            text += f"\n{MID_BAR}\n💎 <b>Board Cleared!</b> +<code>${fmt(payout - game['bet'])}</code> · Bal <code>${fmt(updated['balance'])}</code>"
+            await safe_edit(update, context, text, markup, "Board cleared!")
+            return
+        text, markup = build_mine_board(game, reveal=False)
+        await safe_edit(update, context, text, markup, "Safe gem!")
 
-    m = re.fullmatch(r"atk_dec_([A-Za-z0-9]+)", data)
-    if m:
-        duel = rt().sessions.active_attacks.get(m.group(1))
-        if not duel or duel["status"] != "pending" or tid != duel["p2Id"]:
-            await safe_answer(query, "Only the challenged player can decline.", show_alert=True)
-            return
-        duel["status"] = "declined"
-        rt().sessions.active_attacks.pop(duel["id"], None)
-        penalty, new_bal = await rt().db.apply_attack_reject_penalty(duel["p2Id"])
-        await safe_edit(update, context, f"{header('🏳️', 'Duel Declined')}\n{TOP_BAR}\n<b>{esc(trim_name(duel['p2Name'], 14))}</b> declined.\nPenalty · <code>-${fmt(penalty)}</code> (5% to vault) · Bal <code>${fmt(new_bal)}</code>", toast="Declined (-5%)")
-        return
-
-    m = re.fullmatch(r"atk_acc_([A-Za-z0-9]+)", data)
-    if m:
-        duel = rt().sessions.active_attacks.get(m.group(1))
-        if not duel or duel["status"] != "pending" or tid != duel["p2Id"]:
-            await safe_answer(query, "Only the challenged player can accept.", show_alert=True)
-            return
-        duel["status"] = "locking"
-        status, info = await rt().db.lock_attack_duel(duel["p1Id"], duel["p2Id"], duel["minBalRequired"])
-        if status != "ok":
-            rt().sessions.active_attacks.pop(duel["id"], None)
-            await safe_edit(update, context, f"✕ Duel cancelled ({status}).", toast="Cancelled")
-            return
-        duel["status"], duel["p1Stake"], duel["p2Stake"], duel["last_action_at"] = "playing", info["p1_stake"], info["p2_stake"], time.monotonic()
-        await safe_edit(update, context, build_attack_board(duel), kb([[btn("🎲 Roll Dice", f"atk_roll_{duel['id']}")]]), toast="Duel started!")
-        return
-
-    m = re.fullmatch(r"atk_roll_([A-Za-z0-9]+)", data)
-    if m:
-        duel = rt().sessions.active_attacks.get(m.group(1))
+    elif data.startswith("atk_"):
+        _, act, duel_id = data.split("_", 2)
+        duel = rt().sessions.active_attacks.get(duel_id)
         if not duel:
-            await safe_answer(query, "Duel already finished.", show_alert=True)
+            await safe_answer(query, "Attack expired.", show_alert=True)
             return
-        await _resolve_duel_roll(update, context, duel, tid)
-        return
+        if act == "acc":
+            if tid != duel["p2Id"]:
+                await safe_answer(query, "Only the challenged player can accept.", show_alert=True)
+                return
+            if duel["status"] != "pending":
+                await safe_answer(query, "Already started.")
+                return
+            duel["status"] = "locking"
+            res, info = await rt().db.lock_attack_duel(duel["p1Id"], duel["p2Id"], CONFIG["ATTACK_MIN_BAL"])
+            if res != "ok":
+                rt().sessions.active_attacks.pop(duel_id, None)
+                await safe_edit(update, context, f"⚠️ Attack cancelled ({res}).", None, "Cancelled")
+                return
+            duel["p1Stake"], duel["p2Stake"] = info["p1_stake"], info["p2_stake"]
+            duel["status"] = "playing"
+            duel["last_action_at"] = time.monotonic()
+            await safe_edit(
+                update,
+                context,
+                build_attack_board(duel),
+                kb([[btn(f"🎲 {trim_name(duel['p1Name'], 12)}'s Turn", f"atk_roll_{duel_id}")]]),
+                "Attack started!",
+            )
+        elif act == "dec":
+            if tid != duel["p2Id"]:
+                await safe_answer(query, "Only the challenged player can decline.", show_alert=True)
+                return
+            rt().sessions.active_attacks.pop(duel_id, None)
+            penalty, new_bal = await rt().db.apply_attack_reject_penalty(duel["p2Id"])
+            await safe_edit(
+                update,
+                context,
+                f"{header('✕', 'Attack Declined')}\n{MID_BAR}\n<b>{esc(trim_name(duel['p2Name'], 16))}</b> declined.\n5% penalty (<code>${fmt(penalty)}</code>) sent to global vault.\nBalance · <code>${fmt(new_bal)}</code>",
+                None,
+                "Declined",
+            )
+        elif act == "roll":
+            expected_id = duel["p1Id"] if duel["turn"] == 1 else duel["p2Id"]
+            if tid != expected_id:
+                await safe_answer(query, "Not your turn!", show_alert=True)
+                return
+            await _resolve_duel_roll(update, context, duel, duel["turn"])
 
-    # Transfers
-    m = re.fullmatch(r"txn_no_(TX[A-Z0-9]+)", data)
-    if m:
-        txn = rt().sessions.active_transfers.get(m.group(1))
-        if not txn or txn["status"] != "pending" or tid != txn["senderId"]:
-            await safe_answer(query, "Ticket expired or not yours.", show_alert=True)
+    elif data.startswith("txn_"):
+        _, act, txn_id = data.split("_", 2)
+        txn = rt().sessions.active_transfers.get(txn_id)
+        if not txn or txn["status"] != "pending":
+            await safe_answer(query, "Transfer ticket expired.", show_alert=True)
             return
-        txn["status"] = "cancelled"
-        rt().sessions.active_transfers.pop(txn["id"], None)
-        await safe_edit(update, context, f"{header('✕', 'Transfer Cancelled')}\n<i>Ticket <code>#{txn['id']}</code> cancelled. No coins charged.</i>", toast="Cancelled")
-        return
-
-    m = re.fullmatch(r"txn_ok_(TX[A-Z0-9]+)", data)
-    if m:
-        txn = rt().sessions.active_transfers.get(m.group(1))
-        if not txn or txn["status"] != "pending" or tid != txn["senderId"]:
-            await safe_answer(query, "Ticket expired or not yours.", show_alert=True)
+        if tid != txn["senderId"]:
+            await safe_answer(query, "Only the sender can confirm.", show_alert=True)
             return
-        txn["status"] = "processing"
-        tax, fee_lbl = get_transfer_fee(txn["amount"])
-        status, s_new, r_new = await rt().db.execute_transfer(txn["senderId"], txn["receiverId"], txn["amount"], tax, f"#{txn['id']}")
-        rt().sessions.active_transfers.pop(txn["id"], None)
-        if status != "ok" or not s_new or not r_new:
-            await safe_edit(update, context, "✕ Transfer failed — insufficient balance.", toast="Failed")
+        rt().sessions.active_transfers.pop(txn_id, None)
+        if act == "no":
+            txn["status"] = "cancelled"
+            await safe_edit(update, context, f"✕ Transfer <code>#{txn_id}</code> cancelled. Nothing was charged.", None, "Cancelled")
             return
-        received = txn["amount"] - tax
-        await safe_dm(context.bot, r_new["telegram_id"], f"{header('📥', 'Transfer Received')}\n{MID_BAR}\nFrom <b>{esc(s_new['name'])}</b> · <code>+${fmt(received)}</code>\nNew Balance · <code>${fmt(r_new['balance'])}</code>")
-        await safe_edit(
-            update, context,
-            f"{header('✅', 'Transfer Complete')}\n{TOP_BAR}\n"
-            f"<code>#{txn['id']}</code> · <b>{esc(trim_name(s_new['name'], 12))}</b> → <b>{esc(trim_name(r_new['name'], 12))}</b>\n"
-            f"Sent <code>${fmt(txn['amount'])}</code> · Tax {fee_lbl} · Received <code>+${fmt(received)}</code>\n"
-            f"Your Balance · <code>${fmt(s_new['balance'])}</code>",
-            kb([[btn("📜 History", "act_history"), btn("💰 Wallet", "act_bal")]]),
-            toast="Transfer sent!",
-        )
-        return
-
-    if data.startswith("gld_") and await _handle_guild_callback(update, context, data, tid):
-        return
-    await safe_answer(query)
+        status, s_u, r_u = await rt().db.execute_transfer(txn["senderId"], txn["receiverId"], txn["amount"], txn["tax"], txn_id)
+        if status == "ok" and s_u and r_u:
+            txn["status"] = "done"
+            text = (
+                f"{header('✅', 'Transfer Complete')}\n{TOP_BAR}\n"
+                f"├─ Ticket   · <code>#{txn_id}</code>\n"
+                f"├─ To       · <b>{esc(trim_name(r_u['name'], 16))}</b>\n"
+                f"├─ Sent     · <code>${fmt(txn['amount'])}</code> (Fee <code>${fmt(txn['tax'])}</code>)\n"
+                f"├─ Received · <b>${fmt(txn['received'])}</b>\n"
+                f"└─ Your Bal · <code>${fmt(s_u['balance'])}</code>"
+            )
+            await safe_edit(update, context, text, None, "Transfer sent!")
+        else:
+            await safe_edit(update, context, f"⚠️ Transfer failed ({status}).", None, "Failed")
+    else:
+        await safe_answer(query)
 
 
 # ============================================================================
-# 10. LIFECYCLE, SCHEDULER, APPLICATION BUILDER & ENTRYPOINT
+# 10. ERROR HANDLER, MAINTENANCE JOB, LIFECYCLE & ENTRY POINT
 # ============================================================================
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     err = context.error
-    if isinstance(err, (NetworkError, TimedOut, RetryAfter)):
-        rt().log.warning("Transient Telegram error: %s", err)
+    if isinstance(err, (NetworkError, TimedOut)):
+        rt().log.warning("Transient network error: %s", err)
         return
-    rt().log.exception("Unhandled error for update %r", update, exc_info=err)
+    if isinstance(err, Forbidden):
+        rt().log.debug("Bot blocked or lacks chat access: %s", err)
+        return
+    rt().log.exception("Unhandled bot exception", exc_info=err)
 
 
 async def periodic_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Expire stale duels/transfers/invites and auto-close expired auctions."""
-    try:
-        await cleanup_expired_duels(context.application)
-        await cleanup_expired_transfers(context.application)
-        rt().sessions.cleanup_invites()
-        for auc_id in await rt().db.get_expired_open_auction_ids():
-            await finalize_auction(context.bot, auc_id)
-    except Exception as exc:
-        rt().log.warning("Periodic maintenance error: %s", exc)
+    app = context.application
+    await cleanup_expired_duels(app)
+    await cleanup_expired_transfers(app)
+    rt().sessions.cleanup_stale()
+    for auction_id in await rt().db.get_expired_open_auction_ids():
+        await finalize_auction(app.bot, auction_id, cancel=False)
 
 
 async def post_init(app: Application) -> None:
     await rt().db.init()
     commands = [
-        BotCommand("start", "Open Aniverse Arena menu"),
-        BotCommand("rank", "Profile card, frame & stats"),
-        BotCommand("bal", "Wallet, streak & daily quotas"),
-        BotCommand("quests", "Daily quests & bonus rewards"),
+        BotCommand("start", "Open dashboard & inline menu"),
+        BotCommand("rank", "Profile card, rank & cards"),
         BotCommand("cards", "View your card collection"),
-        BotCommand("cardinfo", "Lookup card details by ID"),
-        BotCommand("auction", "Live card auction hall"),
-        BotCommand("bidcard", "Place a bid on an auction lot"),
-        BotCommand("store", "7-category Prism Store"),
-        BotCommand("history", "Verified SQLite ledger"),
-        BotCommand("checkin", "Daily bonus + streak reward"),
-        BotCommand("dice", "Dice multiplier (1x-6x)"),
+        BotCommand("cardinfo", "Inspect card details & artwork"),
+        BotCommand("auction", "Live card auctions & upload"),
+        BotCommand("store", "Titles, frames, auras & crates"),
+        BotCommand("guild", "Create or manage your guild"),
+        BotCommand("checkin", "Claim daily reward & streak"),
+        BotCommand("bal", "Wallet, quotas & vault"),
+        BotCommand("leaderboard", "Top Rich, Guilds, Level & Titles"),
+        BotCommand("dice", "Roll 1x–6x dice wager"),
         BotCommand("jackpot", "Spin 3-reel jackpot"),
-        BotCommand("quiz", "Anime trivia game"),
-        BotCommand("bid", "3x3 Mines Arena"),
-        BotCommand("attack", "PvP 5-round dice duel"),
-        BotCommand("transfer", "Send coins with confirmation"),
-        BotCommand("guild", "Manage your guild in DM"),
-        BotCommand("leaderboard", "Rich, guild & level rankings"),
-        BotCommand("notify", "Toggle auction DM alerts"),
-        BotCommand("guide", "Interactive 4-page guide"),
+        BotCommand("quiz", "Anime trivia wager"),
+        BotCommand("bid", "Play 3x3 Mines"),
+        BotCommand("attack", "Challenge player to 5-round attack"),
+        BotCommand("transfer", "Send coins with 5% tax"),
+        BotCommand("notify", "Toggle auction DM drop alerts"),
+        BotCommand("history", "SQLite transaction ledger"),
         BotCommand("trade", "Card trading (Coming Soon)"),
-        BotCommand("admin", "Staff & owner control panel"),
+        BotCommand("guide", "Commands & rules"),
+        BotCommand("admin", "Admin panel & permissions"),
     ]
     try:
         await app.bot.set_my_commands(commands)
     except Exception as exc:
-        rt().log.warning("Could not register menu commands: %s", exc)
-    if app.job_queue is not None:
-        app.job_queue.run_repeating(periodic_maintenance_job, interval=30.0, first=20.0, name="arena_maintenance")
-    rt().log.info("Aniverse Arena ready (SQLite %s · %s)", sqlite3.sqlite_version, rt().settings.db_path)
+        rt().log.warning("Could not sync command menu: %s", exc)
+    rt().log.info("Aniverse Arena initialized (SQLite WAL ready at %s)", rt().settings.db_path)
 
 
 async def post_shutdown(app: Application) -> None:
-    await rt().sessions.auto_delete.shutdown()
     await rt().db.close()
     rt().log.info("Aniverse Arena shut down cleanly.")
 
 
-def build_application(settings: Settings | None = None) -> Application:
+def build_application(settings: Settings) -> Application:
     global RT
-    cfg = settings or Settings.from_env()
-    log = configure_logging(cfg.log_level)
-    RT = BotRuntime(
-        settings=cfg,
-        db=SQLiteDatabase(cfg.db_path, default_auction_chat_id=cfg.auction_chat_id),
-        sessions=SessionStore(cooldown_sec=cfg.command_cooldown_sec),
-        log=log,
-    )
+    log = configure_logging(settings.log_level)
+    db = SQLiteDatabase(settings.db_path, default_auction_chat_id=settings.auction_chat_id)
+    sessions = SessionStore(cooldown_sec=settings.command_cooldown_sec)
+    RT = BotRuntime(settings=settings, db=db, sessions=sessions, log=log)
+
     app = (
         ApplicationBuilder()
-        .token(cfg.bot_token)
-        .concurrent_updates(True)
+        .token(settings.bot_token)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
+        .concurrent_updates(True)
         .build()
     )
 
-    # Core & Economy
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("rank", cmd_rank))
-    app.add_handler(CommandHandler(["bal", "wallet"], cmd_bal))
-    app.add_handler(CommandHandler("history", cmd_history))
-    app.add_handler(CommandHandler("quests", cmd_quests))
-    app.add_handler(CommandHandler(["checkin", "daily"], cmd_checkin))
-    app.add_handler(CommandHandler(["leaderboard", "lb", "top"], cmd_leaderboard))
-    app.add_handler(CommandHandler("guide", cmd_guide))
-    app.add_handler(CommandHandler("notify", cmd_notify))
+    handlers: list[tuple[str | tuple[str, ...], Callable[..., Awaitable[Any]]]] = [
+        ("start", cmd_start),
+        (("rank", "profile"), cmd_rank),
+        (("bal", "balance", "wallet"), cmd_bal),
+        ("history", cmd_history),
+        (("cards", "mycards"), cmd_cards),
+        ("cardinfo", cmd_cardinfo),
+        ("notify", cmd_notify),
+        (("auction", "auctions"), cmd_auction),
+        ("bidcard", cmd_bidcard),
+        (("leaderboard", "lb", "top"), cmd_leaderboard),
+        (("checkin", "daily"), cmd_checkin),
+        (("guide", "help"), cmd_guide),
+        ("dice", cmd_dice),
+        ("jackpot", cmd_jackpot),
+        ("quiz", cmd_quiz),
+        ("bid", cmd_bid),
+        ("attack", cmd_attack),
+        ("transfer", cmd_transfer),
+        (("store", "shop"), cmd_store),
+        ("guild", cmd_guild),
+        ("trade", cmd_trade_coming_soon),
+        ("admin", cmd_admin),
+        ("gift", cmd_gift),
+        ("stats", cmd_stats),
+        ("backup", cmd_backup),
+    ]
+    for names, fn in handlers:
+        app.add_handler(CommandHandler(names, fn))
 
-    # Cards & Live Auctions
-    app.add_handler(CommandHandler(["cards", "mycards"], cmd_cards))
-    app.add_handler(CommandHandler("cardinfo", cmd_cardinfo))
-    app.add_handler(CommandHandler("auction", cmd_auction))
-    app.add_handler(CommandHandler("bidcard", cmd_bidcard))
-    app.add_handler(CommandHandler("trade", cmd_trade_coming_soon))
-
-    # Games, Store, Transfers & Guilds
-    app.add_handler(CommandHandler("dice", cmd_dice))
-    app.add_handler(CommandHandler("jackpot", cmd_jackpot))
-    app.add_handler(CommandHandler("quiz", cmd_quiz))
-    app.add_handler(CommandHandler("bid", cmd_bid))
-    app.add_handler(CommandHandler("attack", cmd_attack))
-    app.add_handler(CommandHandler("transfer", cmd_transfer))
-    app.add_handler(CommandHandler(["store", "shop"], cmd_store))
-    app.add_handler(CommandHandler("guild", cmd_guild))
-
-    # Admin & Owner Toolkit
-    app.add_handler(CommandHandler("admin", cmd_admin))
-    app.add_handler(CommandHandler("gift", cmd_gift))
-    app.add_handler(CommandHandler("stats", cmd_stats))
-    app.add_handler(CommandHandler("backup", cmd_backup))
-
-    # Callbacks, Wizard/Photo/Prompt/XP Listener & Error Handler
     app.add_handler(CallbackQueryHandler(handle_callback_query))
-    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_incoming_message))
+    app.add_handler(MessageHandler((filters.PHOTO | (filters.TEXT & ~filters.COMMAND)), handle_incoming_message))
     app.add_error_handler(global_error_handler)
+
+    if app.job_queue is not None:
+        app.job_queue.run_repeating(periodic_maintenance_job, interval=30, first=20)
+    else:
+        log.warning("JobQueue unavailable — install python-telegram-bot[job-queue] for automatic auction expiry checks.")
+
     return app
 
 
 def main() -> None:
-    app = build_application()
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    app = build_application(settings)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
