@@ -25,10 +25,26 @@ export const BOT_COMMANDS: CommandSpec[] = [
     autoDelete: '30s idle',
   },
   {
+    command: '/bal',
+    syntax: '/bal  (alias: /wallet)',
+    category: 'Economy',
+    summary: 'Compact wallet showing live balance, global rank, check-in streak, vault total, and remaining daily game quotas.',
+    limit: 'Unlimited',
+    autoDelete: '30s idle',
+  },
+  {
+    command: '/history',
+    syntax: '/history',
+    category: 'Economy',
+    summary: 'Shows your last 8 verified transactions recorded in the immutable SQLite ledger table.',
+    limit: 'Unlimited',
+    autoDelete: '30s idle',
+  },
+  {
     command: '/leaderboard',
-    syntax: '/leaderboard [1|2|3|rich|guild|level]',
+    syntax: '/leaderboard [1|2|3]  (/lb, /top)',
     category: 'Core',
-    summary: 'Three-page global ranking: Richest players, Guild combined wealth via MongoDB lookup, and Level/XP.',
+    summary: 'Three-page global ranking: Richest players, Guild combined wealth via SQLite JOINs, and Level/XP.',
     limit: 'Unlimited',
     autoDelete: '30s idle',
   },
@@ -42,9 +58,9 @@ export const BOT_COMMANDS: CommandSpec[] = [
   },
   {
     command: '/checkin',
-    syntax: '/checkin',
+    syntax: '/checkin  (alias: /daily)',
     category: 'Economy',
-    summary: 'Daily $1,000 bonus and +50 XP with atomic IST midnight rollover protection.',
+    summary: 'Daily $1,000 bonus + streak bonus (+$100/day, capped at +$1,000 extra) and +50 XP with IST rollover protection.',
     limit: '1 / day (IST)',
     autoDelete: '30s idle',
   },
@@ -92,13 +108,13 @@ export const BOT_COMMANDS: CommandSpec[] = [
     command: '/transfer',
     syntax: '/transfer @user <amount>',
     category: 'Economy',
-    summary: 'Unlimited peer-to-peer transfers (min $1) with 2-minute confirmation ticket, 5% vault tax, and DM receipt.',
+    summary: 'Unlimited peer-to-peer transfers (min $1) in a single ACID transaction with 2m ticket, 5% vault tax, and DM receipt.',
     limit: 'Unlimited',
     autoDelete: '30s idle',
   },
   {
     command: '/store',
-    syntax: '/store',
+    syntax: '/store  (alias: /shop)',
     category: 'Economy',
     summary: 'Four categories including 10 prestige anime titles (auto-equipped), artifacts, auras, and passes.',
     limit: 'Unlimited',
@@ -108,7 +124,7 @@ export const BOT_COMMANDS: CommandSpec[] = [
     command: '/guild',
     syntax: '/guild [create|invite|leave|disband]',
     category: 'Social',
-    summary: 'DM-managed guilds up to 10 members, role promotion/demotion, ownership transfer, and 4 guild titles.',
+    summary: 'DM-managed guilds up to 10 members with foreign-key cascading tables, role promotion, ownership transfer, and 4 guild titles.',
     limit: '10 members',
     autoDelete: '30s idle',
   },
@@ -140,36 +156,52 @@ export const BOT_COMMANDS: CommandSpec[] = [
     command: '/gift',
     syntax: '/gift <@user|id|reply> <amount>',
     category: 'Owner',
-    summary: 'Owner-only 0% tax balance grant gated by OWNER_ID env var with instant DM receipt.',
+    summary: 'Owner-only 0% tax balance grant gated by OWNER_ID env var with ledger entry and DM receipt.',
     limit: 'Owner only',
     autoDelete: '30s idle',
+  },
+  {
+    command: '/stats',
+    syntax: '/stats',
+    category: 'Owner',
+    summary: 'Owner-only live SQLite 3 diagnostics: DB/WAL size, player & guild counts, ledger rows, supply, and active sessions.',
+    limit: 'Owner only',
+    autoDelete: '30s idle',
+  },
+  {
+    command: '/backup',
+    syntax: '/backup',
+    category: 'Owner',
+    summary: 'Owner-only hot online SQLite backup using conn.backup() sent directly to your Telegram DM without stopping the bot.',
+    limit: 'Owner only',
+    autoDelete: 'Persistent',
   },
 ];
 
 export const UPGRADE_NOTES: Array<{ title: string; detail: string }> = [
   {
-    title: 'True HTML escaping',
-    detail: 'Fixed the original no-op esc() regex bug using Python html.escape() to prevent parse crashes and markup injection.',
+    title: 'Zero-setup SQLite 3 WAL engine',
+    detail: '100% stdlib sqlite3 with Write-Ahead Logging and foreign keys — zero MongoDB, zero external server, single .db file.',
   },
   {
-    title: 'Non-blocking async stack',
-    detail: 'Migrated from Telegraf and Mongoose to python-telegram-bot v21+ with Motor async MongoDB and concurrent updates.',
+    title: 'ACID transactions & CHECK guard',
+    detail: 'Every economy mutation runs inside BEGIN IMMEDIATE with a database-level CHECK (balance >= 0) anti-negative-balance rule.',
   },
   {
-    title: 'Date-guarded atomic quotas',
-    detail: 'Added daily.date predicates directly into Dice, Jackpot, Quiz, Check-in, and Attack atomic find_one_and_update filters.',
+    title: 'Normalized 10-table schema + ledger',
+    detail: 'Splits users, guilds, members, cards, titles, inventory, trades, and an immutable transactions ledger audited via /history.',
   },
   {
-    title: 'Guild title race protection',
-    detail: 'Upgraded guild title purchases to atomic $addToSet guards with automatic balance refunds on concurrent conflicts.',
+    title: 'Daily streak bonus & new tools',
+    detail: 'Adds /checkin streak rewards (+$100/day, up to +$1,000 extra), /bal wallet, /history ledger, and quick command aliases.',
   },
   {
-    title: 'Sliding-window rate limiter',
-    detail: 'Added per-user command cooldown enforcement (COMMAND_COOLDOWN_SEC) alongside the 5s group XP cooldown.',
+    title: 'Owner diagnostics & hot backups',
+    detail: 'Adds /stats economy telemetry and /backup online snapshots via SQLite backup() delivered straight to owner DM.',
   },
   {
-    title: 'RetryAfter & clean shutdown',
-    detail: 'Wrapped Telegram sends/edits in retry helpers, registered a global error handler, and cleanly cancel auto-delete tasks on exit.',
+    title: 'True escaping & resilience',
+    detail: 'Fixes the original no-op esc() bug with html.escape(), adds sliding-window rate limiting, RetryAfter retries, and clean shutdown.',
   },
 ];
 
@@ -227,13 +259,10 @@ export function calcLevel(totalXp: number) {
 export const BOT_ENV_TEMPLATE = `# Telegram Bot Token from @BotFather (required)
 BOT_TOKEN=1234567890:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
-# MongoDB Atlas or local connection string (required)
-MONGO_URI=mongodb+srv://username:password@cluster.mongodb.net/aniverse_arena?retryWrites=true&w=majority
+# SQLite 3 database file path (auto-created on first run, no server needed!)
+DB_PATH=data/aniverse_arena.db
 
-# Optional explicit database name (defaults to URI path or "aniverse_arena")
-MONGO_DB_NAME=aniverse_arena
-
-# Comma-separated Telegram numeric user IDs allowed to use /gift (optional)
+# Comma-separated Telegram numeric user IDs allowed to use /gift, /stats, /backup
 OWNER_ID=123456789
 
 # Logging level: DEBUG, INFO, WARNING, ERROR

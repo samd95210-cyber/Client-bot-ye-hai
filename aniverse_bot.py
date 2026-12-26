@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
-"""Aniverse Arena Telegram Bot — Production Single-File Async Implementation.
+"""Aniverse Arena Telegram Bot — Production Single-File Async SQLite 3 Edition.
 
-Upgraded from Node.js (Telegraf + Mongoose) to Python 3.11+ using
-``python-telegram-bot`` v21+ and ``motor`` (async MongoDB).
+Built with Python 3.11+, ``python-telegram-bot`` v21+, and stdlib ``sqlite3``
+(zero MongoDB, zero external database server required).
 
-Logical sections inside this file:
-  1. Configuration & Logging
-  2. Game Constants & Catalogs (Cards, Jackpot, Quiz, Store, Guild Titles)
-  3. Formatting, Timezone & Pure Helpers
-  4. Async MongoDB Repository Layer
-  5. Rate Limiting, Locks, Auto-Delete & Session Manager
-  6. Telegram Resilience Helpers (Safe Reply / Edit / Photo / Error Handler)
-  7. UI View Builders (Start, Rank, Leaderboard, Guide, Store, Guild, Games)
-  8. Command Handlers (All 17 Commands + Group XP Listener)
-  9. Callback Query Router
- 10. Application Bootstrap & Graceful Shutdown
+Key engineering upgrades:
+  • Full ACID transactions (``BEGIN IMMEDIATE``) with ``WAL`` mode & foreign keys
+  • ``CHECK (balance >= 0)`` database-level anti-negative-balance guarantee
+  • 10 normalized relational tables including an immutable ``transactions`` ledger
+  • Daily IST check-in streak bonus (+$100/day, capped at +$1,000 extra)
+  • New commands: ``/bal`` (wallet), ``/history`` (ledger), ``/stats`` & ``/backup`` (owner)
+  • Aliases: ``/daily``, ``/lb``, ``/top``, ``/shop``, ``/wallet``
+  • Strict HTML escaping, sliding-window rate limiter, RetryAfter resilience,
+    hot online SQLite backup, tracked auto-delete tasks & graceful shutdown.
 """
 
 from __future__ import annotations
@@ -26,18 +24,18 @@ import os
 import random
 import re
 import secrets
+import sqlite3
 import sys
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable
-from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterator
 
-from bson import ObjectId
 from dotenv import load_dotenv
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection, AsyncIOMotorDatabase
-from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -57,6 +55,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from zoneinfo import ZoneInfo
 
 # ============================================================================
 # 1. CONFIGURATION & LOGGING
@@ -68,43 +67,28 @@ IST = ZoneInfo("Asia/Kolkata")
 TOP_DIV = "══════════▫▣▫══════════"
 MID_DIV = "──────────▫▣▫──────────"
 ANON_GROUP_ID = "1087968824"
-EXCLUDED_USER_FILTER: dict[str, Any] = {
-    "telegramId": {"$ne": ANON_GROUP_ID},
-    "username": {"$ne": "groupanonymousbot"},
-}
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Runtime configuration loaded strictly from environment variables."""
+    """Runtime settings loaded strictly from environment variables."""
 
     bot_token: str
-    mongo_uri: str
-    mongo_db_name: str
+    db_path: Path
     owner_ids: frozenset[str]
     log_level: str = "INFO"
     command_cooldown_sec: float = 1.0
 
     @classmethod
     def from_env(cls) -> Settings:
-        """Load and validate required environment variables."""
+        """Validate and load environment configuration."""
         bot_token = os.getenv("BOT_TOKEN", "").strip()
-        mongo_uri = os.getenv("MONGO_URI", "").strip()
         if not bot_token:
             raise SystemExit("ERROR: BOT_TOKEN is missing in your .env file.")
-        if not mongo_uri:
-            raise SystemExit("ERROR: MONGO_URI is missing in your .env file.")
 
-        explicit_db = os.getenv("MONGO_DB_NAME", "").strip()
-        if explicit_db:
-            db_name = explicit_db
-        else:
-            parsed_path = urlparse(mongo_uri).path.lstrip("/").split("?")[0]
-            db_name = parsed_path or "aniverse_arena"
-
+        raw_db = os.getenv("DB_PATH", "data/aniverse_arena.db").strip() or "data/aniverse_arena.db"
         raw_owners = os.getenv("OWNER_ID", "")
-        owner_ids = frozenset(part.strip() for part in raw_owners.split(",") if part.strip())
-
+        owner_ids = frozenset(p.strip() for p in raw_owners.split(",") if p.strip())
         try:
             cooldown = max(0.0, float(os.getenv("COMMAND_COOLDOWN_SEC", "1.0")))
         except ValueError:
@@ -112,23 +96,21 @@ class Settings:
 
         return cls(
             bot_token=bot_token,
-            mongo_uri=mongo_uri,
-            mongo_db_name=db_name,
+            db_path=Path(raw_db),
             owner_ids=owner_ids,
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
             command_cooldown_sec=cooldown,
         )
 
     def is_owner(self, user_id: int | str) -> bool:
-        """Return True if the given Telegram user ID has owner permissions."""
+        """Return True if the Telegram user ID is listed in OWNER_ID."""
         return str(user_id) in self.owner_ids
 
 
 def configure_logging(level_name: str) -> logging.Logger:
-    """Configure structured console logging and quiet noisy HTTP loggers."""
-    level = getattr(logging, level_name, logging.INFO)
+    """Configure structured console logging and suppress noisy library loggers."""
     logging.basicConfig(
-        level=level,
+        level=getattr(logging, level_name, logging.INFO),
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stdout,
@@ -138,10 +120,6 @@ def configure_logging(level_name: str) -> logging.Logger:
     return logging.getLogger("aniverse_arena")
 
 
-SETTINGS = Settings.from_env()
-logger = configure_logging(SETTINGS.log_level)
-
-
 # ============================================================================
 # 2. GAME CONSTANTS & CATALOGS
 # ============================================================================
@@ -149,6 +127,8 @@ logger = configure_logging(SETTINGS.log_level)
 CONFIG: dict[str, Any] = {
     "START_BALANCE": 0,
     "CHECKIN_REWARD": 1000,
+    "CHECKIN_STREAK_STEP": 100,
+    "CHECKIN_STREAK_CAP": 1000,
     "DICE_DAILY_LIMIT": 20,
     "DICE_MIN_BET": 1000,
     "JACKPOT_DAILY_LIMIT": 10,
@@ -176,15 +156,8 @@ CONFIG: dict[str, Any] = {
     "GUILD_CREATE_COST": 100000,
     "GUILD_MAX_MEMBERS": 10,
     "GUILD_INVITE_EXPIRE_SEC": 300,
-    "XP": {
-        "MSG": 10,
-        "CHECKIN": 50,
-        "GAME_PLAY": 20,
-        "GAME_WIN": 40,
-        "AUCTION_WIN": 100,
-    },
+    "XP": {"MSG": 10, "CHECKIN": 50, "GAME_PLAY": 20, "GAME_WIN": 40, "AUCTION_WIN": 100},
     "MSG_COOLDOWN_SEC": 5.0,
-    "AUCTION_DURATION_MINS": 60,
     "AUTO_DELETE_SEC": 30.0,
     "MAX_SAFE_INT": 9_007_199_254_740_991,
 }
@@ -208,7 +181,6 @@ ANIME_CARDS: tuple[dict[str, Any], ...] = (
 )
 
 JACKPOT_ICONS: tuple[str, ...] = ("👒", "🍥", "🐉", "👁️", "⚔️", "🔥", "👑", "⚡")
-
 QUIZ_MODE_ICON: dict[str, str] = {"easy": "🟢", "medium": "🟡", "hard": "🔴"}
 
 QUIZ_BANK: dict[str, tuple[dict[str, Any], ...]] = {
@@ -294,10 +266,21 @@ STORE_ITEMS: dict[str, tuple[dict[str, Any], ...]] = {
     ),
 }
 
-SMALL_CAPS_MAP: dict[str, str] = str.maketrans(
-    "abcdefghijklmnopqrstuvwxyz",
-    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
-)
+SMALL_CAPS_MAP = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")
+
+LEDGER_ICONS: dict[str, str] = {
+    "checkin": "🎁",
+    "dice": "🎲",
+    "jackpot": "🎰",
+    "quiz": "🧠",
+    "bid": "💣",
+    "attack": "⚔️",
+    "transfer_in": "📥",
+    "transfer_out": "📤",
+    "store": "🛍️",
+    "guild": "🛡️",
+    "gift": "🎀",
+}
 
 
 # ============================================================================
@@ -305,12 +288,12 @@ SMALL_CAPS_MAP: dict[str, str] = str.maketrans(
 # ============================================================================
 
 def esc(value: Any = "") -> str:
-    """Safely escape user-supplied strings for Telegram HTML parse mode."""
+    """Safely escape user input for Telegram HTML parse mode."""
     return html.escape(str(value), quote=False)
 
 
 def fmt(number: int | float | None) -> str:
-    """Format a number with comma separators."""
+    """Format integers with thousands commas."""
     try:
         return f"{int(number or 0):,}"
     except (TypeError, ValueError):
@@ -323,110 +306,107 @@ def sc(text: str = "") -> str:
 
 
 def sb(text: str = "") -> str:
-    """Convert ASCII letters to Unicode mathematical bold serif."""
+    """Convert ASCII letters to Unicode bold serif."""
     out: list[str] = []
     for ch in str(text):
-        code = ord(ch)
-        if 65 <= code <= 90:
-            out.append(chr(0x1D400 + (code - 65)))
-        elif 97 <= code <= 122:
-            out.append(chr(0x1D41A + (code - 97)))
+        c = ord(ch)
+        if 65 <= c <= 90:
+            out.append(chr(0x1D400 + c - 65))
+        elif 97 <= c <= 122:
+            out.append(chr(0x1D41A + c - 97))
         else:
             out.append(ch)
     return "".join(out)
 
 
 def trim_name(text: str | None = "Player", max_len: int = 16) -> str:
-    """Collapse whitespace and truncate long display names cleanly."""
-    cleaned = re.sub(r"\s+", " ", str(text or "Player")).strip()
-    if len(cleaned) <= max_len:
-        return cleaned
-    return f"{cleaned[: max_len - 1]}…"
+    """Collapse whitespace and truncate display names neatly."""
+    clean = re.sub(r"\s+", " ", str(text or "Player")).strip()
+    return clean if len(clean) <= max_len else f"{clean[: max_len - 1]}…"
 
 
 def now_ist() -> datetime:
-    """Return current timezone-aware IST datetime."""
+    """Current timezone-aware IST datetime."""
     return datetime.now(IST)
 
 
 def get_today_ist() -> str:
-    """Return YYYY-MM-DD date string in Asia/Kolkata timezone."""
+    """Return YYYY-MM-DD in Asia/Kolkata timezone."""
     return now_ist().strftime("%Y-%m-%d")
 
 
+def get_yesterday_ist() -> str:
+    """Return yesterday's YYYY-MM-DD in Asia/Kolkata timezone."""
+    return (now_ist() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 def get_week_key_ist() -> str:
-    """Return ISO week key (YYYY-Www) in Asia/Kolkata timezone."""
-    iso_year, iso_week, _ = now_ist().isocalendar()
-    return f"{iso_year}-W{iso_week:02d}"
+    """Return ISO week key (YYYY-Www) in IST."""
+    y, w, _ = now_ist().isocalendar()
+    return f"{y}-W{w:02d}"
 
 
 def get_timestamp_ist() -> str:
-    """Return human-readable IST timestamp for receipts and leaderboards."""
+    """Human-readable IST timestamp for receipts and headers."""
     return now_ist().strftime("%d-%m-%Y %H:%M IST")
 
 
 def get_time_until_midnight_ist() -> str:
-    """Return remaining hours and minutes until next 12:00 AM IST reset."""
-    current = now_ist()
-    next_midnight = (current + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    total_mins = max(1, int((next_midnight - current).total_seconds() // 60))
-    hrs, mins = divmod(total_mins, 60)
-    return f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
+    """Time remaining until next 12:00 AM IST reset."""
+    cur = now_ist()
+    nxt = (cur + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    mins = max(1, int((nxt - cur).total_seconds() // 60))
+    h, m = divmod(mins, 60)
+    return f"{h}h {m}m" if h else f"{m}m"
 
 
 def gen_short_id(prefix: str = "", byte_len: int = 4) -> str:
-    """Generate a compact URL/callback-safe alphanumeric token."""
+    """Generate compact uppercase alphanumeric callback token."""
     return f"{prefix}{secrets.token_hex(byte_len).upper()}"
 
 
-def is_valid_int_amount(raw: str) -> int | None:
-    """Parse strictly non-negative ASCII digits into a safe integer."""
+def is_valid_int_amount(raw: str | None) -> int | None:
+    """Strictly parse positive/zero ASCII digits inside safe bounds."""
     if not raw or not re.fullmatch(r"\d+", raw):
         return None
     val = int(raw)
-    if val > CONFIG["MAX_SAFE_INT"]:
-        return None
-    return val
+    return val if val <= CONFIG["MAX_SAFE_INT"] else None
 
 
 def is_anonymous_group_actor(tg_user: TgUser | None) -> bool:
-    """Return True for Telegram's anonymous group admin pseudo-account."""
-    if tg_user is None:
-        return True
-    if str(tg_user.id) == ANON_GROUP_ID:
-        return True
-    if (tg_user.username or "").lower() == "groupanonymousbot":
-        return True
-    return False
+    """Ignore Telegram's anonymous group admin pseudo-account."""
+    return (
+        tg_user is None
+        or str(tg_user.id) == ANON_GROUP_ID
+        or (tg_user.username or "").lower() == "groupanonymousbot"
+    )
 
 
 def find_card(card_id: str) -> dict[str, Any] | None:
-    """Look up an anime card from the catalog by case-insensitive ID."""
-    target = str(card_id).upper()
-    return next((c for c in ANIME_CARDS if c["id"].upper() == target), None)
+    t = str(card_id).upper()
+    return next((c for c in ANIME_CARDS if c["id"] == t), None)
 
 
 def find_store_item(cat_key: str, item_id: str) -> dict[str, Any] | None:
-    """Look up a title or store item by category key and ID."""
     pool = STORE_TITLES if cat_key == "titles" else STORE_ITEMS.get(cat_key, ())
     return next((it for it in pool if it["id"] == item_id), None)
 
 
-def get_level_info(total_xp: int | float = 0) -> dict[str, int]:
-    """Compute level, current XP inside level, and XP required for next level."""
-    level = 1
-    needed_xp = 100
-    remaining = max(0, int(total_xp or 0))
-    while remaining >= needed_xp:
-        remaining -= needed_xp
+def find_guild_title(title_id: str | None) -> dict[str, Any]:
+    return next((t for t in GUILD_TITLES if t["id"] == (title_id or "GT1")), GUILD_TITLES[0])
+
+
+def get_level_info(total_xp: int = 0) -> dict[str, int]:
+    """Doubling XP level curve: 100 -> 200 -> 400 -> 800 ..."""
+    level, needed, rem = 1, 100, max(0, int(total_xp or 0))
+    while rem >= needed:
+        rem -= needed
         level += 1
-        needed_xp *= 2
-    return {"level": level, "currentXp": remaining, "neededXp": needed_xp}
+        needed *= 2
+    return {"level": level, "currentXp": rem, "neededXp": needed}
 
 
-def get_display_title(user_doc: dict[str, Any] | None) -> str:
-    """Return the user's equipped store title or 'None'."""
-    equipped_id = (user_doc or {}).get("equippedTitle") or ""
+def get_display_title(equipped_id: str | None) -> str:
     if equipped_id:
         found = next((t for t in STORE_TITLES if t["id"] == equipped_id), None)
         if found:
@@ -434,445 +414,1148 @@ def get_display_title(user_doc: dict[str, Any] | None) -> str:
     return "None"
 
 
-def get_guild_title_obj(guild_doc: dict[str, Any] | None) -> dict[str, Any]:
-    """Return the guild's equipped title object, defaulting to Initiate."""
-    gid = (guild_doc or {}).get("guildTitleId") or "GT1"
-    return next((t for t in GUILD_TITLES if t["id"] == gid), GUILD_TITLES[0])
-
-
-def get_guild_owned_titles(guild_doc: dict[str, Any] | None) -> set[str]:
-    """Return set of owned guild title IDs (always includes GT1)."""
-    raw = (guild_doc or {}).get("ownedTitles") or []
-    result = {str(x) for x in raw}
-    result.add("GT1")
-    return result
-
-
-def get_guild_role_label(guild_doc: dict[str, Any], user_id: str) -> str:
-    """Format a member's guild role label."""
-    uid = str(user_id)
-    if str(guild_doc.get("leaderId")) == uid:
-        return "👑 Leader"
-    if uid in (guild_doc.get("viceLeaderIds") or []):
-        return "⚡ Vice-Leader"
-    return "🛡️ Member"
-
-
-def format_win_rate(wins: int = 0, losses: int = 0) -> str:
-    """Format wins/losses with rounded percentage."""
-    w, l = int(wins or 0), int(losses or 0)
-    total = w + l
-    pct = f"{round((w / total) * 100)}%" if total > 0 else "—"
-    return f"{w}W / {l}L · {pct}"
+def format_win_rate(wins: int, losses: int) -> str:
+    total = wins + losses
+    return f"{wins}W / {losses}L · {round((wins / total) * 100)}%" if total else f"{wins}W / {losses}L · —"
 
 
 def build_progress_bar(current: int, needed: int, size: int = 10) -> str:
-    """Render a Unicode progress bar with bold percentage."""
     ratio = min(1.0, max(0.0, current / needed)) if needed > 0 else 0.0
     filled = round(ratio * size)
-    pct = round(ratio * 100)
-    return f"{'▰' * filled}{'▱' * (size - filled)} <b>{pct}%</b>"
+    return f"{'▰' * filled}{'▱' * (size - filled)} <b>{round(ratio * 100)}%</b>"
 
 
 def rank_badge(index: int) -> str:
-    """Return medal emoji for top 3 or padded numeric rank badge."""
-    if index == 0:
-        return "🥇"
-    if index == 1:
-        return "🥈"
-    if index == 2:
-        return "🥉"
-    return f"<code>#{index + 1:02d}</code>"
+    return ("🥇", "🥈", "🥉")[index] if index < 3 else f"<code>#{index + 1:02d}</code>"
 
 
 def get_transfer_tax_pct_text() -> str:
-    """Format the transfer tax percentage string."""
     pct = float(CONFIG["TRANSFER_TAX_PERCENT"]) * 100
-    if pct <= 0:
-        return "0%"
     return f"{int(pct)}%" if pct.is_integer() else f"{pct:.1f}%"
 
 
 def get_transfer_fee(amount: int) -> tuple[int, str]:
-    """Calculate integer basis-point transfer tax routed to the global vault."""
+    """Integer basis-point fee calculation routed to the global vault."""
     pct = float(CONFIG["TRANSFER_TAX_PERCENT"])
     if pct <= 0:
         return 0, "Free (0%)"
-    safe_amt = max(0, int(amount))
-    bps = round(pct * 10_000)
-    tax = min(safe_amt, max(0, (safe_amt * bps) // 10_000))
-    pct_text = get_transfer_tax_pct_text()
-    label = f"-${fmt(tax)} ({pct_text} → Vault)" if tax > 0 else f"$0 ({pct_text})"
-    return tax, label
+    amt = max(0, int(amount))
+    tax = min(amt, (amt * round(pct * 10_000)) // 10_000)
+    pct_txt = get_transfer_tax_pct_text()
+    return tax, (f"-${fmt(tax)} ({pct_txt} → Vault)" if tax > 0 else f"$0 ({pct_txt})")
 
 
 def calc_bid_multiplier(game: dict[str, Any]) -> float:
-    """Return current Mines multiplier rounded to 1 decimal place."""
     return round(len(game["opened"]) * game["step_mult"], 1)
 
 
 def calc_bid_payout(game: dict[str, Any]) -> int:
-    """Return integer cashout amount for the active Mines board."""
     return int(game["bet"] * calc_bid_multiplier(game))
 
 
-def fresh_daily_doc(today: str) -> dict[str, Any]:
-    """Return a clean daily quota subdocument for IST date rollover."""
-    return {
-        "date": today,
-        "checkedIn": False,
-        "diceUsed": 0,
-        "jackpotUsed": 0,
-        "quizUsed": 0,
-        "attackUsed": 0,
-        "msgs": 0,
-    }
-
-
 # ============================================================================
-# 4. ASYNC MONGODB REPOSITORY LAYER
+# 4. ASYNC SQLITE 3 ACID REPOSITORY LAYER (NO MONGODB)
 # ============================================================================
 
-class Database:
-    """Async MongoDB wrapper managing users, guilds, trades, and global vault."""
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    telegram_id        TEXT PRIMARY KEY,
+    name               TEXT NOT NULL DEFAULT 'Player',
+    username           TEXT NOT NULL DEFAULT '',
+    balance            INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    xp                 INTEGER NOT NULL DEFAULT 0 CHECK (xp >= 0),
+    wins               INTEGER NOT NULL DEFAULT 0 CHECK (wins >= 0),
+    losses             INTEGER NOT NULL DEFAULT 0 CHECK (losses >= 0),
+    bid_wins           INTEGER NOT NULL DEFAULT 0 CHECK (bid_wins >= 0),
+    bid_losses         INTEGER NOT NULL DEFAULT 0 CHECK (bid_losses >= 0),
+    attack_wins        INTEGER NOT NULL DEFAULT 0 CHECK (attack_wins >= 0),
+    attack_losses      INTEGER NOT NULL DEFAULT 0 CHECK (attack_losses >= 0),
+    equipped_title     TEXT NOT NULL DEFAULT '',
+    checkin_streak     INTEGER NOT NULL DEFAULT 0 CHECK (checkin_streak >= 0),
+    last_checkin_date  TEXT NOT NULL DEFAULT '',
+    daily_date         TEXT NOT NULL DEFAULT '',
+    daily_checked_in   INTEGER NOT NULL DEFAULT 0,
+    daily_dice_used    INTEGER NOT NULL DEFAULT 0 CHECK (daily_dice_used >= 0),
+    daily_jackpot_used INTEGER NOT NULL DEFAULT 0 CHECK (daily_jackpot_used >= 0),
+    daily_quiz_used    INTEGER NOT NULL DEFAULT 0 CHECK (daily_quiz_used >= 0),
+    daily_attack_used  INTEGER NOT NULL DEFAULT 0 CHECK (daily_attack_used >= 0),
+    daily_msgs         INTEGER NOT NULL DEFAULT 0 CHECK (daily_msgs >= 0),
+    weekly_key         TEXT NOT NULL DEFAULT '',
+    weekly_msgs        INTEGER NOT NULL DEFAULT 0 CHECK (weekly_msgs >= 0),
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
 
-    def __init__(self, uri: str, db_name: str) -> None:
-        self.client: AsyncIOMotorClient = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=10_000)
-        self.db: AsyncIOMotorDatabase = self.client[db_name]
-        self.users: AsyncIOMotorCollection = self.db["users"]
-        self.guilds: AsyncIOMotorCollection = self.db["guilds"]
-        self.global_state: AsyncIOMotorCollection = self.db["globalstates"]
-        self.trades: AsyncIOMotorCollection = self.db["trades"]
+CREATE INDEX IF NOT EXISTS idx_users_username ON users (LOWER(username));
+CREATE INDEX IF NOT EXISTS idx_users_rich ON users (balance DESC, xp DESC);
+CREATE INDEX IF NOT EXISTS idx_users_xp ON users (xp DESC, balance DESC);
+CREATE INDEX IF NOT EXISTS idx_users_daily_msgs ON users (daily_date, daily_msgs DESC);
+CREATE INDEX IF NOT EXISTS idx_users_weekly_msgs ON users (weekly_key, weekly_msgs DESC);
 
-    async def connect_and_init(self) -> None:
-        """Verify connection, create indexes, and purge anonymous group artifacts."""
-        await self.client.admin.command("ping")
-        await self.users.create_index([("telegramId", ASCENDING)], unique=True)
-        await self.users.create_index([("username", ASCENDING)])
-        await self.users.create_index([("guildId", ASCENDING)])
-        await self.users.create_index([("balance", DESCENDING), ("xp", DESCENDING)])
-        await self.users.create_index([("xp", DESCENDING), ("balance", DESCENDING)])
-        await self.users.create_index([("daily.date", ASCENDING), ("daily.msgs", DESCENDING)])
-        await self.users.create_index([("weekly.weekKey", ASCENDING), ("weekly.msgs", DESCENDING)])
-        await self.guilds.create_index([("name", ASCENDING)], unique=True)
-        await self.trades.create_index([("listingId", ASCENDING)], unique=True)
-        await self.users.delete_many(
-            {"$or": [{"telegramId": ANON_GROUP_ID}, {"username": "groupanonymousbot"}]}
-        )
-        await self.get_global_state()
-        logger.info("MongoDB connected and indexes verified (db=%s).", self.db.name)
+CREATE TABLE IF NOT EXISTS guilds (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    emoji          TEXT NOT NULL DEFAULT '🛡️',
+    leader_id      TEXT NOT NULL,
+    guild_title_id TEXT NOT NULL DEFAULT 'GT1',
+    level          INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL
+);
 
-    def close(self) -> None:
-        """Close the Motor client cleanly."""
-        self.client.close()
+CREATE TABLE IF NOT EXISTS guild_members (
+    guild_id    INTEGER NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+    telegram_id TEXT NOT NULL UNIQUE REFERENCES users(telegram_id) ON DELETE CASCADE,
+    role        TEXT NOT NULL CHECK (role IN ('leader', 'vice', 'member')),
+    joined_at   TEXT NOT NULL,
+    PRIMARY KEY (guild_id, telegram_id)
+);
 
-    async def get_global_state(self) -> dict[str, Any]:
-        """Fetch or lazily initialize the singleton global vault document."""
-        state = await self.global_state.find_one_and_update(
-            {"_id": "main"},
-            {"$setOnInsert": {"vault": 0, "auctionIndex": 0}},
-            upsert=True,
-            return_document=ReturnDocument.AFTER,
-        )
-        return state or {"_id": "main", "vault": 0, "auctionIndex": 0}
+CREATE INDEX IF NOT EXISTS idx_gm_guild ON guild_members (guild_id);
 
-    async def add_to_vault(self, amount: int) -> None:
-        """Atomically credit taxes, penalties, or store revenue to the global vault."""
+CREATE TABLE IF NOT EXISTS guild_titles (
+    guild_id    INTEGER NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+    title_id    TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, title_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_cards (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id TEXT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    card_id     TEXT NOT NULL,
+    acquired_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_uc_user ON user_cards (telegram_id);
+
+CREATE TABLE IF NOT EXISTS user_titles (
+    telegram_id TEXT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    title_id    TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    PRIMARY KEY (telegram_id, title_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_inventory (
+    telegram_id TEXT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    item_id     TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    PRIMARY KEY (telegram_id, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS global_state (
+    key       TEXT PRIMARY KEY,
+    int_value INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    txn_ref    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    actor_id   TEXT NOT NULL,
+    target_id  TEXT,
+    amount     INTEGER NOT NULL,
+    tax        INTEGER NOT NULL DEFAULT 0,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_txn_actor ON transactions (actor_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_txn_target ON transactions (target_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS trades (
+    listing_id TEXT PRIMARY KEY,
+    card_id    TEXT NOT NULL,
+    seller_id  TEXT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    price      INTEGER NOT NULL CHECK (price > 0),
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class SQLiteDatabase:
+    """Thread-safe, async-friendly SQLite 3 repository with full ACID transactions."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._conn: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("SQLite database is not initialized.")
+        return self._conn
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        """Run a multi-statement write safely inside BEGIN IMMEDIATE ... COMMIT."""
+        conn = self._require_conn()
+        with self._lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _ts_now() -> str:
+        return get_timestamp_ist()
+
+    def _hydrate_rollover(self, conn: sqlite3.Connection, tid: str, today: str, this_week: str) -> sqlite3.Row | None:
+        row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+        if row is None:
+            return None
+        updates: dict[str, Any] = {}
+        if row["daily_date"] != today:
+            updates.update({
+                "daily_date": today,
+                "daily_checked_in": 0,
+                "daily_dice_used": 0,
+                "daily_jackpot_used": 0,
+                "daily_quiz_used": 0,
+                "daily_attack_used": 0,
+                "daily_msgs": 0,
+            })
+        if row["weekly_key"] != this_week:
+            updates.update({"weekly_key": this_week, "weekly_msgs": 0})
+        if updates:
+            updates["updated_at"] = self._ts_now()
+            cols = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE users SET {cols} WHERE telegram_id = ?", (*updates.values(), tid))
+            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+        return row
+
+    def _add_vault(self, conn: sqlite3.Connection, amount: int) -> None:
         if amount > 0:
-            await self.global_state.update_one(
-                {"_id": "main"},
-                {"$inc": {"vault": int(amount)}},
-                upsert=True,
+            conn.execute(
+                "INSERT INTO global_state (key, int_value) VALUES ('vault', ?) "
+                "ON CONFLICT(key) DO UPDATE SET int_value = int_value + excluded.int_value",
+                (int(amount),),
             )
+
+    def _log_txn(
+        self,
+        conn: sqlite3.Connection,
+        kind: str,
+        actor_id: str,
+        amount: int,
+        *,
+        target_id: str | None = None,
+        tax: int = 0,
+        note: str = "",
+        txn_ref: str | None = None,
+    ) -> str:
+        ref = txn_ref or gen_short_id("TX", byte_len=3)
+        conn.execute(
+            "INSERT INTO transactions (txn_ref, kind, actor_id, target_id, amount, tax, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ref, kind, str(actor_id), str(target_id) if target_id else None, int(amount), int(tax), note, self._ts_now()),
+        )
+        return ref
+
+    def _attach_relations(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        u = dict(row)
+        tid = u["telegram_id"]
+        u["cards"] = [r[0] for r in conn.execute("SELECT card_id FROM user_cards WHERE telegram_id = ? ORDER BY id ASC", (tid,)).fetchall()]
+        u["owned_titles"] = [r[0] for r in conn.execute("SELECT title_id FROM user_titles WHERE telegram_id = ? ORDER BY title_id ASC", (tid,)).fetchall()]
+        u["inventory"] = [r[0] for r in conn.execute("SELECT item_id FROM user_inventory WHERE telegram_id = ? ORDER BY item_id ASC", (tid,)).fetchall()]
+        gm = conn.execute("SELECT guild_id, role FROM guild_members WHERE telegram_id = ?", (tid,)).fetchone()
+        u["guild_id"] = gm["guild_id"] if gm else None
+        u["guild_role"] = gm["role"] if gm else None
+        return u
+
+    def _sync_init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("INSERT OR IGNORE INTO global_state (key, int_value) VALUES ('vault', 0), ('auction_index', 0)")
+        conn.execute("DELETE FROM users WHERE telegram_id = ? OR LOWER(username) = 'groupanonymousbot'", (ANON_GROUP_ID,))
+        self._conn = conn
+
+    async def init(self) -> None:
+        await asyncio.to_thread(self._sync_init)
+
+    def _sync_close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.execute("PRAGMA optimize")
+                except Exception:
+                    pass
+                self._conn.close()
+                self._conn = None
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._sync_close)
+
+    # --- Users & Profiles ---
+
+    def _sync_get_or_create_user(self, tid: str, name: str, username: str) -> dict[str, Any]:
+        today, this_week, ts = get_today_ist(), get_week_key_ist(), self._ts_now()
+        clean_name = name or "Player"
+        clean_uname = (username or "").lower()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO users (telegram_id, name, username, balance, daily_date, weekly_key, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (tid, clean_name, clean_uname, CONFIG["START_BALANCE"], today, this_week, ts, ts),
+                )
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            else:
+                if row["name"] != clean_name or (clean_uname and row["username"] != clean_uname):
+                    conn.execute(
+                        "UPDATE users SET name = ?, username = CASE WHEN ? != '' THEN ? ELSE username END, updated_at = ? WHERE telegram_id = ?",
+                        (clean_name, clean_uname, clean_uname, ts, tid),
+                    )
+                row = self._hydrate_rollover(conn, tid, today, this_week)
+            return self._attach_relations(conn, row)
 
     async def get_user(self, tg_user: TgUser) -> dict[str, Any]:
-        """Fetch or create a player profile and roll over daily/weekly IST counters."""
-        tid = str(tg_user.id)
-        today = get_today_ist()
-        this_week = get_week_key_ist()
-        clean_name = tg_user.first_name or "Player"
-        clean_uname = (tg_user.username or "").lower()
+        return await asyncio.to_thread(self._sync_get_or_create_user, str(tg_user.id), tg_user.first_name or "Player", tg_user.username or "")
 
-        doc = await self.users.find_one({"telegramId": tid})
-        if doc is None:
-            new_doc: dict[str, Any] = {
-                "telegramId": tid,
-                "name": clean_name,
-                "username": clean_uname,
-                "balance": CONFIG["START_BALANCE"],
-                "xp": 0,
-                "wins": 0,
-                "losses": 0,
-                "bidWins": 0,
-                "bidLosses": 0,
-                "attackWins": 0,
-                "attackLosses": 0,
-                "cards": [],
-                "ownedTitles": [],
-                "equippedTitle": "",
-                "inventory": [],
-                "guildId": None,
-                "daily": fresh_daily_doc(today),
-                "weekly": {"weekKey": this_week, "msgs": 0},
-                "createdAt": datetime.utcnow(),
-                "updatedAt": datetime.utcnow(),
-            }
-            await self.users.insert_one(new_doc)
-            return new_doc
+    def _sync_find_user(self, tid: str | None = None, username: str | None = None) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        with self._lock:
+            if tid is not None:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ? AND telegram_id != ?", (str(tid), ANON_GROUP_ID)).fetchone()
+            elif username is not None:
+                uname = username.lstrip("@").lower()
+                row = conn.execute("SELECT * FROM users WHERE LOWER(username) = ? AND telegram_id != ?", (uname, ANON_GROUP_ID)).fetchone()
+            else:
+                return None
+            return self._attach_relations(conn, row) if row else None
 
-        updates: dict[str, Any] = {}
-        if doc.get("name") != clean_name:
-            updates["name"] = clean_name
-        if clean_uname and doc.get("username") != clean_uname:
-            updates["username"] = clean_uname
-
-        for field_name in ("xp", "wins", "losses", "bidWins", "bidLosses", "attackWins", "attackLosses"):
-            if not isinstance(doc.get(field_name), (int, float)):
-                updates[field_name] = 0
-        for list_field in ("cards", "ownedTitles", "inventory"):
-            if not isinstance(doc.get(list_field), list):
-                updates[list_field] = []
-        if not isinstance(doc.get("equippedTitle"), str):
-            updates["equippedTitle"] = ""
-
-        daily = doc.get("daily")
-        if not isinstance(daily, dict) or daily.get("date") != today:
-            updates["daily"] = fresh_daily_doc(today)
-        else:
-            for d_key in ("diceUsed", "jackpotUsed", "quizUsed", "attackUsed", "msgs"):
-                if not isinstance(daily.get(d_key), (int, float)):
-                    updates[f"daily.{d_key}"] = 0
-
-        weekly = doc.get("weekly")
-        if not isinstance(weekly, dict) or weekly.get("weekKey") != this_week:
-            updates["weekly"] = {"weekKey": this_week, "msgs": 0}
-        elif not isinstance(weekly.get("msgs"), (int, float)):
-            updates["weekly.msgs"] = 0
-
-        if updates:
-            updates["updatedAt"] = datetime.utcnow()
-            refreshed = await self.users.find_one_and_update(
-                {"telegramId": tid},
-                {"$set": updates},
-                return_document=ReturnDocument.AFTER,
-            )
-            return refreshed or doc
-        return doc
-
-    async def find_user_by_id(self, telegram_id: str) -> dict[str, Any] | None:
-        """Fetch an existing non-anonymous player by Telegram ID."""
-        return await self.users.find_one({"telegramId": str(telegram_id), **EXCLUDED_USER_FILTER})
+    async def find_user_by_id(self, tid: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._sync_find_user, tid, None)
 
     async def find_user_by_username(self, username: str) -> dict[str, Any] | None:
-        """Fetch an existing non-anonymous player by lowercase username."""
-        uname = username.lstrip("@").lower()
-        return await self.users.find_one({"username": uname, **EXCLUDED_USER_FILTER})
+        return await asyncio.to_thread(self._sync_find_user, None, username)
 
-    async def get_global_rank(self, user_doc: dict[str, Any]) -> int:
-        """Compute 1-indexed wealth rank across all players."""
-        bal = int(user_doc.get("balance") or 0)
-        xp = int(user_doc.get("xp") or 0)
-        ahead = await self.users.count_documents(
-            {
-                **EXCLUDED_USER_FILTER,
-                "$or": [{"balance": {"$gt": bal}}, {"balance": bal, "xp": {"$gt": xp}}],
-            }
-        )
-        return ahead + 1
+    def _sync_get_rank_snapshot(self, tid: str) -> dict[str, Any]:
+        today, this_week = get_today_ist(), get_week_key_ist()
+        conn = self._require_conn()
+        with self._lock:
+            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            if row is None:
+                return {}
+            u = self._attach_relations(conn, row)
+            total_users = conn.execute("SELECT COUNT(*) FROM users WHERE telegram_id != ?", (ANON_GROUP_ID,)).fetchone()[0]
+            bal, xp = u["balance"], u["xp"]
+            global_pos = conn.execute(
+                "SELECT COUNT(*) + 1 FROM users WHERE telegram_id != ? AND (balance > ? OR (balance = ? AND xp > ?))",
+                (ANON_GROUP_ID, bal, bal, xp),
+            ).fetchone()[0]
+            today_msgs = u["daily_msgs"] if u["daily_date"] == today else 0
+            weekly_msgs = u["weekly_msgs"] if u["weekly_key"] == this_week else 0
+            today_rank = (
+                conn.execute("SELECT COUNT(*) + 1 FROM users WHERE telegram_id != ? AND daily_date = ? AND daily_msgs > ?", (ANON_GROUP_ID, today, today_msgs)).fetchone()[0]
+                if today_msgs > 0 else None
+            )
+            weekly_rank = (
+                conn.execute("SELECT COUNT(*) + 1 FROM users WHERE telegram_id != ? AND weekly_key = ? AND weekly_msgs > ?", (ANON_GROUP_ID, this_week, weekly_msgs)).fetchone()[0]
+                if weekly_msgs > 0 else None
+            )
+            listed = conn.execute("SELECT COUNT(*) FROM trades WHERE seller_id = ?", (tid,)).fetchone()[0]
+            u.update({
+                "total_users": total_users, "global_pos": global_pos,
+                "today_msgs": today_msgs, "weekly_msgs_cur": weekly_msgs,
+                "today_rank": today_rank, "weekly_rank": weekly_rank, "listed_trades": listed,
+            })
+            return u
 
-    async def get_level_rank(self, user_doc: dict[str, Any]) -> int:
-        """Compute 1-indexed XP/level rank across all players."""
-        xp = int(user_doc.get("xp") or 0)
-        bal = int(user_doc.get("balance") or 0)
-        ahead = await self.users.count_documents(
-            {
-                **EXCLUDED_USER_FILTER,
-                "$or": [{"xp": {"$gt": xp}}, {"xp": xp, "balance": {"$gt": bal}}],
-            }
-        )
-        return ahead + 1
+    async def get_rank_snapshot(self, tid: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_get_rank_snapshot, str(tid))
 
-    async def get_guild_leaderboard(self) -> list[dict[str, Any]]:
-        """Aggregate all guilds ranked by combined member balance."""
-        pipeline: list[dict[str, Any]] = [
-            {
-                "$lookup": {
-                    "from": "users",
-                    "let": {"gid": "$_id"},
-                    "pipeline": [
-                        {
-                            "$match": {
-                                "$expr": {"$eq": ["$guildId", "$$gid"]},
-                                "telegramId": {"$ne": ANON_GROUP_ID},
-                                "username": {"$ne": "groupanonymousbot"},
-                            }
-                        }
-                    ],
-                    "as": "members",
-                }
-            },
-            {
-                "$addFields": {
-                    "memberCount": {"$size": "$members"},
-                    "combinedBalance": {"$sum": "$members.balance"},
-                }
-            },
-            {"$sort": {"combinedBalance": -1, "memberCount": -1}},
-            {"$project": {"members": 0}},
+    def _sync_get_vault(self) -> int:
+        conn = self._require_conn()
+        with self._lock:
+            row = conn.execute("SELECT int_value FROM global_state WHERE key = 'vault'").fetchone()
+            return int(row[0]) if row else 0
+
+    async def get_vault(self) -> int:
+        return await asyncio.to_thread(self._sync_get_vault)
+
+    # --- Leaderboards ---
+
+    def _sync_leaderboard(self, page: int, caller_id: str | None) -> dict[str, Any]:
+        conn = self._require_conn()
+        with self._lock:
+            total_users = conn.execute("SELECT COUNT(*) FROM users WHERE telegram_id != ?", (ANON_GROUP_ID,)).fetchone()[0]
+            vault = conn.execute("SELECT int_value FROM global_state WHERE key = 'vault'").fetchone()[0]
+            caller = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (caller_id,)).fetchone() if caller_id and caller_id != ANON_GROUP_ID else None
+
+            if page == 1:
+                rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, balance, xp FROM users WHERE telegram_id != ? ORDER BY balance DESC, xp DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
+                my_pos = conn.execute("SELECT COUNT(*) + 1 FROM users WHERE telegram_id != ? AND (balance > ? OR (balance = ? AND xp > ?))", (ANON_GROUP_ID, caller["balance"], caller["balance"], caller["xp"])).fetchone()[0] if caller else None
+                return {"rows": rows, "total_users": total_users, "vault": vault, "my_pos": my_pos, "my_val": caller["balance"] if caller else 0}
+
+            if page == 2:
+                rows = [dict(r) for r in conn.execute(
+                    """
+                    SELECT g.id, g.name, g.emoji, g.guild_title_id,
+                           COUNT(gm.telegram_id) AS member_count,
+                           COALESCE(SUM(u.balance), 0) AS combined_balance
+                    FROM guilds g
+                    LEFT JOIN guild_members gm ON gm.guild_id = g.id
+                    LEFT JOIN users u ON u.telegram_id = gm.telegram_id AND u.telegram_id != ?
+                    GROUP BY g.id
+                    ORDER BY combined_balance DESC, member_count DESC
+                    """,
+                    (ANON_GROUP_ID,),
+                ).fetchall()]
+                my_gid = conn.execute("SELECT guild_id FROM guild_members WHERE telegram_id = ?", (caller_id,)).fetchone() if caller else None
+                my_idx = next((i for i, r in enumerate(rows) if my_gid and r["id"] == my_gid[0]), -1)
+                return {"rows": rows[:10], "total_guilds": len(rows), "my_pos": (my_idx + 1) if my_idx >= 0 else None, "my_val": rows[my_idx]["combined_balance"] if my_idx >= 0 else 0}
+
+            rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, xp, balance FROM users WHERE telegram_id != ? ORDER BY xp DESC, balance DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
+            my_pos = conn.execute("SELECT COUNT(*) + 1 FROM users WHERE telegram_id != ? AND (xp > ? OR (xp = ? AND balance > ?))", (ANON_GROUP_ID, caller["xp"], caller["xp"], caller["balance"])).fetchone()[0] if caller else None
+            return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": caller["xp"] if caller else 0}
+
+    async def get_leaderboard(self, page: int, caller_id: str | None) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_leaderboard, page, caller_id)
+
+    # --- Economy: Check-in w/ Streak Bonus ---
+
+    def _sync_claim_checkin(self, tid: str) -> tuple[bool, dict[str, Any], int, int]:
+        today, yesterday = get_today_ist(), get_yesterday_ist()
+        with self._tx() as conn:
+            row = self._hydrate_rollover(conn, tid, today, get_week_key_ist())
+            if row is None:
+                raise ValueError("User not found")
+            if row["daily_checked_in"]:
+                return False, self._attach_relations(conn, row), 0, 0
+            streak = (row["checkin_streak"] + 1) if row["last_checkin_date"] == yesterday else 1
+            streak_bonus = min(CONFIG["CHECKIN_STREAK_CAP"], max(0, (streak - 1) * CONFIG["CHECKIN_STREAK_STEP"]))
+            total_reward = CONFIG["CHECKIN_REWARD"] + streak_bonus
+            conn.execute(
+                "UPDATE users SET daily_checked_in = 1, checkin_streak = ?, last_checkin_date = ?, "
+                "balance = balance + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                (streak, today, total_reward, CONFIG["XP"]["CHECKIN"], self._ts_now(), tid),
+            )
+            self._log_txn(conn, "checkin", tid, total_reward, note=f"Day {streak} streak (+${fmt(streak_bonus)} bonus)")
+            updated = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            return True, self._attach_relations(conn, updated), total_reward, streak_bonus
+
+    async def claim_checkin(self, tg_user: TgUser) -> tuple[bool, dict[str, Any], int, int]:
+        await self.get_user(tg_user)
+        return await asyncio.to_thread(self._sync_claim_checkin, str(tg_user.id))
+
+    # --- Games: Dice, Jackpot, Quiz, Mines (/bid) ---
+
+    def _sync_try_start_dice(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
+        today = get_today_ist()
+        with self._tx() as conn:
+            row = self._hydrate_rollover(conn, tid, today, get_week_key_ist())
+            if row["daily_dice_used"] >= CONFIG["DICE_DAILY_LIMIT"]:
+                return "limit", dict(row)
+            if row["balance"] < amount:
+                return "balance", dict(row)
+            conn.execute(
+                "UPDATE users SET balance = balance - ?, daily_dice_used = daily_dice_used + 1, updated_at = ? WHERE telegram_id = ?",
+                (amount, self._ts_now(), tid),
+            )
+            return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def try_start_dice(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_try_start_dice, tid, amount)
+
+    def _sync_settle_dice(self, tid: str, bet: int, rolled: int) -> dict[str, Any]:
+        payout = bet * rolled
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if rolled > 1 else CONFIG["XP"]["GAME_PLAY"]
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET balance = balance + ?, wins = wins + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                (payout, 1 if rolled > 1 else 0, xp_gain, self._ts_now(), tid),
+            )
+            self._log_txn(conn, "dice", tid, payout - bet, note=f"Rolled {rolled} ({rolled}x on ${fmt(bet)})")
+            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def settle_dice(self, tid: str, bet: int, rolled: int) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_settle_dice, tid, bet, rolled)
+
+    def _sync_refund_dice(self, tid: str, amount: int) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE users SET balance = balance + ?, daily_dice_used = MAX(0, daily_dice_used - 1) WHERE telegram_id = ?", (amount, tid))
+
+    async def refund_dice(self, tid: str, amount: int) -> None:
+        await asyncio.to_thread(self._sync_refund_dice, tid, amount)
+
+    def _sync_try_start_jackpot(self, tid: str) -> tuple[bool, dict[str, Any]]:
+        today = get_today_ist()
+        with self._tx() as conn:
+            row = self._hydrate_rollover(conn, tid, today, get_week_key_ist())
+            if row["daily_jackpot_used"] >= CONFIG["JACKPOT_DAILY_LIMIT"]:
+                return False, dict(row)
+            conn.execute("UPDATE users SET daily_jackpot_used = daily_jackpot_used + 1, updated_at = ? WHERE telegram_id = ?", (self._ts_now(), tid))
+            return True, dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def try_start_jackpot(self, tid: str) -> tuple[bool, dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_try_start_jackpot, tid)
+
+    def _sync_settle_jackpot(self, tid: str, reward: int, match_label: str) -> dict[str, Any]:
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if reward > 0 else CONFIG["XP"]["GAME_PLAY"]
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET balance = balance + ?, wins = wins + ?, losses = losses + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                (reward, 1 if reward > 0 else 0, 1 if reward == 0 else 0, xp_gain, self._ts_now(), tid),
+            )
+            if reward > 0:
+                self._log_txn(conn, "jackpot", tid, reward, note=match_label)
+            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def settle_jackpot(self, tid: str, reward: int, match_label: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_settle_jackpot, tid, reward, match_label)
+
+    def _sync_refund_jackpot(self, tid: str) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE users SET daily_jackpot_used = MAX(0, daily_jackpot_used - 1) WHERE telegram_id = ?", (tid,))
+
+    async def refund_jackpot(self, tid: str) -> None:
+        await asyncio.to_thread(self._sync_refund_jackpot, tid)
+
+    def _sync_try_start_quiz(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
+        today = get_today_ist()
+        with self._tx() as conn:
+            row = self._hydrate_rollover(conn, tid, today, get_week_key_ist())
+            if row["daily_quiz_used"] >= CONFIG["QUIZ_DAILY_LIMIT"]:
+                return "limit", dict(row)
+            if row["balance"] < amount:
+                return "balance", dict(row)
+            conn.execute("UPDATE users SET balance = balance - ?, daily_quiz_used = daily_quiz_used + 1, updated_at = ? WHERE telegram_id = ?", (amount, self._ts_now(), tid))
+            return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def try_start_quiz(self, tid: str, amount: int) -> tuple[str, dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_try_start_quiz, tid, amount)
+
+    def _sync_settle_quiz(self, tid: str, bet: int, payout: int, is_right: bool, mode: str) -> dict[str, Any]:
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if is_right else CONFIG["XP"]["GAME_PLAY"]
+        with self._tx() as conn:
+            if is_right:
+                conn.execute("UPDATE users SET balance = balance + ?, wins = wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?", (payout, xp_gain, self._ts_now(), tid))
+                self._log_txn(conn, "quiz", tid, payout - bet, note=f"Won {mode} quiz")
+            else:
+                conn.execute("UPDATE users SET losses = losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?", (xp_gain, self._ts_now(), tid))
+                self._add_vault(conn, bet)
+                self._log_txn(conn, "quiz", tid, -bet, note=f"Lost {mode} quiz")
+            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def settle_quiz(self, tid: str, bet: int, payout: int, is_right: bool, mode: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_settle_quiz, tid, bet, payout, is_right, mode)
+
+    def _sync_refund_quiz(self, tid: str, amount: int) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE users SET balance = balance + ?, daily_quiz_used = MAX(0, daily_quiz_used - 1) WHERE telegram_id = ?", (amount, tid))
+
+    async def refund_quiz(self, tid: str, amount: int) -> None:
+        await asyncio.to_thread(self._sync_refund_quiz, tid, amount)
+
+    def _sync_try_start_bid(self, tid: str, amount: int) -> tuple[bool, dict[str, Any]]:
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            if row["balance"] < amount:
+                return False, dict(row)
+            conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (amount, self._ts_now(), tid))
+            return True, dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def try_start_bid(self, tid: str, amount: int) -> tuple[bool, dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_try_start_bid, tid, amount)
+
+    def _sync_settle_bid(self, tid: str, bet: int, payout: int, won: bool, mult: float, mode: str) -> dict[str, Any]:
+        with self._tx() as conn:
+            if won:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, wins = wins + 1, bid_wins = bid_wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                    (payout, CONFIG["XP"]["GAME_WIN"], self._ts_now(), tid),
+                )
+                self._log_txn(conn, "bid", tid, payout - bet, note=f"Mines {mode} cashout {mult:.1f}x")
+            else:
+                conn.execute(
+                    "UPDATE users SET losses = losses + 1, bid_losses = bid_losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                    (CONFIG["XP"]["GAME_PLAY"], self._ts_now(), tid),
+                )
+                self._add_vault(conn, bet)
+                self._log_txn(conn, "bid", tid, -bet, note=f"Mines {mode} bomb hit")
+            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def settle_bid(self, tid: str, bet: int, payout: int, won: bool, mult: float, mode: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_settle_bid, tid, bet, payout, won, mult, mode)
+
+    def _sync_refund_bid(self, tid: str, amount: int) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (amount, tid))
+
+    async def refund_bid(self, tid: str, amount: int) -> None:
+        await asyncio.to_thread(self._sync_refund_bid, tid, amount)
+
+
+    # --- PvP Attack Duels ---
+
+    def _sync_attack_reject_penalty(self, defender_id: str) -> tuple[int, int]:
+        with self._tx() as conn:
+            row = conn.execute("SELECT balance FROM users WHERE telegram_id = ?", (defender_id,)).fetchone()
+            if row is None:
+                return 0, 0
+            penalty = int(max(0, row["balance"]) * CONFIG["ATTACK_REJECT_PENALTY"])
+            if penalty > 0:
+                conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (penalty, self._ts_now(), defender_id))
+                self._add_vault(conn, penalty)
+                self._log_txn(conn, "attack", defender_id, -penalty, note="Duel reject penalty (5% → Vault)")
+            new_bal = conn.execute("SELECT balance FROM users WHERE telegram_id = ?", (defender_id,)).fetchone()[0]
+            return penalty, new_bal
+
+    async def apply_attack_reject_penalty(self, defender_id: str) -> tuple[int, int]:
+        return await asyncio.to_thread(self._sync_attack_reject_penalty, defender_id)
+
+    def _sync_lock_attack_duel(self, p1_id: str, p2_id: str, min_bal: int) -> tuple[str, dict[str, Any]]:
+        today = get_today_ist()
+        with self._tx() as conn:
+            p1 = self._hydrate_rollover(conn, p1_id, today, get_week_key_ist())
+            p2 = self._hydrate_rollover(conn, p2_id, today, get_week_key_ist())
+            if not p1 or not p2:
+                return "missing", {}
+            if p1["balance"] < min_bal or p2["balance"] < min_bal:
+                return "balance", {}
+            if p1["daily_attack_used"] >= CONFIG["ATTACK_DAILY_LIMIT"]:
+                return "limit", {}
+            p1_stake = int(p1["balance"] * CONFIG["ATTACK_STEAL_PERCENT"])
+            p2_stake = int(p2["balance"] * CONFIG["ATTACK_STEAL_PERCENT"])
+            ts = self._ts_now()
+            conn.execute("UPDATE users SET balance = balance - ?, daily_attack_used = daily_attack_used + 1, updated_at = ? WHERE telegram_id = ?", (p1_stake, ts, p1_id))
+            conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (p2_stake, ts, p2_id))
+            return "ok", {"p1_name": p1["name"], "p2_name": p2["name"], "p1_stake": p1_stake, "p2_stake": p2_stake}
+
+    async def lock_attack_duel(self, p1_id: str, p2_id: str, min_bal: int) -> tuple[str, dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_lock_attack_duel, p1_id, p2_id, min_bal)
+
+    def _sync_settle_attack_duel(self, w_id: str, l_id: str, refund: int, stolen: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._tx() as conn:
+            ts = self._ts_now()
+            conn.execute(
+                "UPDATE users SET balance = balance + ?, wins = wins + 1, attack_wins = attack_wins + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                (refund + stolen, CONFIG["XP"]["GAME_WIN"], ts, w_id),
+            )
+            conn.execute(
+                "UPDATE users SET losses = losses + 1, attack_losses = attack_losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                (CONFIG["XP"]["GAME_PLAY"], ts, l_id),
+            )
+            self._log_txn(conn, "attack", w_id, stolen, target_id=l_id, note="Duel victory (stole 25%)")
+            self._log_txn(conn, "attack", l_id, -stolen, target_id=w_id, note="Duel defeat (-25%)")
+            w = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (w_id,)).fetchone())
+            l = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (l_id,)).fetchone())
+            return w, l
+
+    async def settle_attack_duel(self, w_id: str, l_id: str, refund: int, stolen: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_settle_attack_duel, w_id, l_id, refund, stolen)
+
+    def _sync_refund_attack_duel(self, p1_id: str, p1_stake: int, p2_id: str, p2_stake: int) -> None:
+        with self._tx() as conn:
+            if p1_stake > 0:
+                conn.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (p1_stake, p1_id))
+            if p2_stake > 0:
+                conn.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (p2_stake, p2_id))
+
+    async def refund_attack_duel(self, p1_id: str, p1_stake: int, p2_id: str, p2_stake: int) -> None:
+        await asyncio.to_thread(self._sync_refund_attack_duel, p1_id, p1_stake, p2_id, p2_stake)
+
+    # --- Transfers (Single Atomic ACID Transaction!) ---
+
+    def _sync_execute_transfer(self, sender_id: str, receiver_id: str, amount: int, tax: int, txn_ref: str) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+        received = amount - tax
+        with self._tx() as conn:
+            s = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (sender_id,)).fetchone()
+            r = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (receiver_id,)).fetchone()
+            if not s:
+                return "missing_sender", None, None
+            if not r:
+                return "missing_receiver", None, None
+            if s["balance"] < amount:
+                return "low_balance", dict(s), None
+            ts = self._ts_now()
+            conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (amount, ts, sender_id))
+            conn.execute("UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?", (received, ts, receiver_id))
+            self._add_vault(conn, tax)
+            self._log_txn(conn, "transfer_out", sender_id, -amount, target_id=receiver_id, tax=tax, note=f"Sent to {trim_name(r['name'], 12)}", txn_ref=txn_ref)
+            self._log_txn(conn, "transfer_in", receiver_id, received, target_id=sender_id, tax=tax, note=f"From {trim_name(s['name'], 12)}", txn_ref=txn_ref)
+            s_new = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (sender_id,)).fetchone())
+            r_new = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (receiver_id,)).fetchone())
+            return "ok", s_new, r_new
+
+    async def execute_transfer(self, sender_id: str, receiver_id: str, amount: int, tax: int, txn_ref: str) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_execute_transfer, sender_id, receiver_id, amount, tax, txn_ref)
+
+    # --- Store ---
+
+    def _sync_buy_store_item(self, tid: str, cat_key: str, item: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        is_title = cat_key == "titles"
+        table = "user_titles" if is_title else "user_inventory"
+        col = "title_id" if is_title else "item_id"
+        with self._tx() as conn:
+            u = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            if not u:
+                return "missing", None
+            exists = conn.execute(f"SELECT 1 FROM {table} WHERE telegram_id = ? AND {col} = ?", (tid, item["id"])).fetchone()
+            if exists:
+                return "owned", self._attach_relations(conn, u)
+            if u["balance"] < item["price"]:
+                return "balance", self._attach_relations(conn, u)
+            ts = self._ts_now()
+            conn.execute(f"INSERT INTO {table} (telegram_id, {col}, unlocked_at) VALUES (?, ?, ?)", (tid, item["id"], ts))
+            if is_title:
+                conn.execute("UPDATE users SET balance = balance - ?, equipped_title = ?, updated_at = ? WHERE telegram_id = ?", (item["price"], item["id"], ts, tid))
+            else:
+                conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (item["price"], ts, tid))
+            self._add_vault(conn, item["price"])
+            self._log_txn(conn, "store", tid, -item["price"], note=f"Bought {item['name']}")
+            updated = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+            return "ok", self._attach_relations(conn, updated)
+
+    async def buy_store_item(self, tid: str, cat_key: str, item: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_buy_store_item, tid, cat_key, item)
+
+    def _sync_equip_title(self, tid: str, title_id: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            owned = conn.execute("SELECT 1 FROM user_titles WHERE telegram_id = ? AND title_id = ?", (tid, title_id)).fetchone()
+            if not owned:
+                return None
+            conn.execute("UPDATE users SET equipped_title = ?, updated_at = ? WHERE telegram_id = ?", (title_id, self._ts_now(), tid))
+            return self._attach_relations(conn, conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+    async def equip_title(self, tid: str, title_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._sync_equip_title, tid, title_id)
+
+    # --- Guilds (Normalized Foreign-Key Tables) ---
+
+    def _load_guild_dict(self, conn: sqlite3.Connection, guild_id: int) -> dict[str, Any] | None:
+        g = conn.execute("SELECT * FROM guilds WHERE id = ?", (int(guild_id),)).fetchone()
+        if not g:
+            return None
+        d = dict(g)
+        d["owned_titles"] = [r[0] for r in conn.execute("SELECT title_id FROM guild_titles WHERE guild_id = ?", (guild_id,)).fetchall()]
+        if "GT1" not in d["owned_titles"]:
+            d["owned_titles"].insert(0, "GT1")
+        d["members"] = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT u.telegram_id, u.name, u.username, u.balance, u.xp, gm.role
+                FROM guild_members gm
+                JOIN users u ON u.telegram_id = gm.telegram_id
+                WHERE gm.guild_id = ? AND u.telegram_id != ?
+                ORDER BY u.balance DESC
+                """,
+                (guild_id, ANON_GROUP_ID),
+            ).fetchall()
         ]
-        return await self.guilds.aggregate(pipeline).to_list(length=500)
+        return d
 
-    async def find_guild(self, guild_id: str | ObjectId | None) -> dict[str, Any] | None:
-        """Safely fetch a guild document by ObjectId or hex string."""
-        if not guild_id:
+    async def get_guild(self, guild_id: int | str | None) -> dict[str, Any] | None:
+        if guild_id is None:
             return None
         try:
-            oid = guild_id if isinstance(guild_id, ObjectId) else ObjectId(str(guild_id))
-        except Exception:
+            gid = int(guild_id)
+        except (TypeError, ValueError):
             return None
-        return await self.guilds.find_one({"_id": oid})
+        return await asyncio.to_thread(lambda: self._load_guild_dict_locked(gid))
 
-    async def get_guild_members(self, guild_oid: ObjectId) -> list[dict[str, Any]]:
-        """Return sorted guild member roster (richest first)."""
-        return (
-            await self.users.find({"guildId": guild_oid, **EXCLUDED_USER_FILTER})
-            .sort("balance", DESCENDING)
-            .to_list(length=CONFIG["GUILD_MAX_MEMBERS"] + 5)
-        )
+    def _load_guild_dict_locked(self, gid: int) -> dict[str, Any] | None:
+        with self._lock:
+            return self._load_guild_dict(self._require_conn(), gid)
+
+    def _sync_create_guild(self, leader_id: str, name: str) -> tuple[str, dict[str, Any] | None]:
+        cost = CONFIG["GUILD_CREATE_COST"]
+        with self._tx() as conn:
+            u = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (leader_id,)).fetchone()
+            if not u:
+                return "missing", None
+            if conn.execute("SELECT 1 FROM guild_members WHERE telegram_id = ?", (leader_id,)).fetchone():
+                return "already_in_guild", None
+            if conn.execute("SELECT 1 FROM guilds WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
+                return "name_taken", None
+            if u["balance"] < cost:
+                return "balance", None
+            ts = self._ts_now()
+            conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (cost, ts, leader_id))
+            cur = conn.execute("INSERT INTO guilds (name, emoji, leader_id, guild_title_id, level, created_at) VALUES (?, '🛡️', ?, 'GT1', 1, ?)", (name, leader_id, ts))
+            gid = int(cur.lastrowid)
+            conn.execute("INSERT INTO guild_members (guild_id, telegram_id, role, joined_at) VALUES (?, ?, 'leader', ?)", (gid, leader_id, ts))
+            conn.execute("INSERT INTO guild_titles (guild_id, title_id, unlocked_at) VALUES (?, 'GT1', ?)", (gid, ts))
+            self._add_vault(conn, cost)
+            self._log_txn(conn, "guild", leader_id, -cost, note=f"Created guild {name}")
+            return "ok", self._load_guild_dict(conn, gid)
+
+    async def create_guild(self, leader_id: str, name: str) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_create_guild, leader_id, name)
+
+    def _sync_join_guild(self, guild_id: int, tid: str) -> tuple[str, dict[str, Any] | None]:
+        with self._tx() as conn:
+            g = conn.execute("SELECT id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g:
+                return "missing", None
+            if conn.execute("SELECT 1 FROM guild_members WHERE telegram_id = ?", (tid,)).fetchone():
+                return "already_in_guild", None
+            cnt = conn.execute("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?", (guild_id,)).fetchone()[0]
+            if cnt >= CONFIG["GUILD_MAX_MEMBERS"]:
+                return "full", None
+            conn.execute("INSERT INTO guild_members (guild_id, telegram_id, role, joined_at) VALUES (?, ?, 'member', ?)", (guild_id, tid, self._ts_now()))
+            return "ok", self._load_guild_dict(conn, guild_id)
+
+    async def join_guild(self, guild_id: int, tid: str) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_join_guild, guild_id, tid)
+
+    def _sync_leave_guild(self, tid: str) -> tuple[str, str]:
+        with self._tx() as conn:
+            gm = conn.execute("SELECT guild_id, role FROM guild_members WHERE telegram_id = ?", (tid,)).fetchone()
+            if not gm:
+                return "none", ""
+            gid = int(gm["guild_id"])
+            gname = conn.execute("SELECT name FROM guilds WHERE id = ?", (gid,)).fetchone()[0]
+            if gm["role"] == "leader":
+                nxt = conn.execute(
+                    "SELECT telegram_id FROM guild_members WHERE guild_id = ? AND telegram_id != ? "
+                    "ORDER BY CASE role WHEN 'vice' THEN 0 ELSE 1 END ASC, joined_at ASC LIMIT 1",
+                    (gid, tid),
+                ).fetchone()
+                if nxt is None:
+                    conn.execute("DELETE FROM guilds WHERE id = ?", (gid,))
+                    return "disbanded", gname
+                conn.execute("UPDATE guild_members SET role = 'leader' WHERE guild_id = ? AND telegram_id = ?", (gid, nxt[0]))
+                conn.execute("UPDATE guilds SET leader_id = ? WHERE id = ?", (nxt[0], gid))
+            conn.execute("DELETE FROM guild_members WHERE telegram_id = ?", (tid,))
+            return "left", gname
+
+    async def leave_guild(self, tid: str) -> tuple[str, str]:
+        return await asyncio.to_thread(self._sync_leave_guild, tid)
+
+    def _sync_disband_guild(self, actor_id: str, guild_id: int | None = None) -> tuple[str, str]:
+        with self._tx() as conn:
+            if guild_id is None:
+                gm = conn.execute("SELECT guild_id, role FROM guild_members WHERE telegram_id = ?", (actor_id,)).fetchone()
+                if not gm:
+                    return "none", ""
+                guild_id = int(gm["guild_id"])
+            g = conn.execute("SELECT id, name, leader_id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g:
+                return "none", ""
+            if g["leader_id"] != actor_id:
+                return "forbidden", g["name"]
+            conn.execute("DELETE FROM guilds WHERE id = ?", (guild_id,))
+            return "ok", g["name"]
+
+    async def disband_guild(self, actor_id: str, guild_id: int | None = None) -> tuple[str, str]:
+        return await asyncio.to_thread(self._sync_disband_guild, actor_id, guild_id)
+
+    def _sync_toggle_vice(self, actor_id: str, guild_id: int, target_id: str) -> tuple[str, dict[str, Any] | None]:
+        with self._tx() as conn:
+            g = conn.execute("SELECT leader_id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g or g["leader_id"] != actor_id:
+                return "forbidden", None
+            gm = conn.execute("SELECT role FROM guild_members WHERE guild_id = ? AND telegram_id = ?", (guild_id, target_id)).fetchone()
+            if not gm or gm["role"] == "leader":
+                return "invalid", None
+            new_role = "member" if gm["role"] == "vice" else "vice"
+            conn.execute("UPDATE guild_members SET role = ? WHERE guild_id = ? AND telegram_id = ?", (new_role, guild_id, target_id))
+            return new_role, self._load_guild_dict(conn, guild_id)
+
+    async def toggle_vice(self, actor_id: str, guild_id: int, target_id: str) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_toggle_vice, actor_id, guild_id, target_id)
+
+    def _sync_transfer_leader(self, actor_id: str, guild_id: int, target_id: str) -> tuple[str, dict[str, Any] | None]:
+        with self._tx() as conn:
+            g = conn.execute("SELECT leader_id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g or g["leader_id"] != actor_id:
+                return "forbidden", None
+            if not conn.execute("SELECT 1 FROM guild_members WHERE guild_id = ? AND telegram_id = ?", (guild_id, target_id)).fetchone():
+                return "invalid", None
+            conn.execute("UPDATE guild_members SET role = 'member' WHERE guild_id = ? AND telegram_id = ?", (guild_id, actor_id))
+            conn.execute("UPDATE guild_members SET role = 'leader' WHERE guild_id = ? AND telegram_id = ?", (guild_id, target_id))
+            conn.execute("UPDATE guilds SET leader_id = ? WHERE id = ?", (target_id, guild_id))
+            return "ok", self._load_guild_dict(conn, guild_id)
+
+    async def transfer_leader(self, actor_id: str, guild_id: int, target_id: str) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_transfer_leader, actor_id, guild_id, target_id)
+
+    def _sync_kick_member(self, actor_id: str, guild_id: int, target_id: str) -> tuple[str, dict[str, Any] | None]:
+        with self._tx() as conn:
+            g = conn.execute("SELECT leader_id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g or g["leader_id"] != actor_id:
+                return "forbidden", None
+            if target_id == actor_id:
+                return "invalid", None
+            conn.execute("DELETE FROM guild_members WHERE guild_id = ? AND telegram_id = ?", (guild_id, target_id))
+            return "ok", self._load_guild_dict(conn, guild_id)
+
+    async def kick_member(self, actor_id: str, guild_id: int, target_id: str) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_kick_member, actor_id, guild_id, target_id)
+
+    def _sync_buy_guild_title(self, actor_id: str, guild_id: int, title_obj: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        with self._tx() as conn:
+            g = conn.execute("SELECT leader_id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g or g["leader_id"] != actor_id:
+                return "forbidden", None
+            if conn.execute("SELECT 1 FROM guild_titles WHERE guild_id = ? AND title_id = ?", (guild_id, title_obj["id"])).fetchone():
+                return "owned", self._load_guild_dict(conn, guild_id)
+            if title_obj["price"] > 0:
+                bal = conn.execute("SELECT balance FROM users WHERE telegram_id = ?", (actor_id,)).fetchone()[0]
+                if bal < title_obj["price"]:
+                    return "balance", None
+                conn.execute("UPDATE users SET balance = balance - ?, updated_at = ? WHERE telegram_id = ?", (title_obj["price"], self._ts_now(), actor_id))
+                self._add_vault(conn, title_obj["price"])
+                self._log_txn(conn, "guild", actor_id, -title_obj["price"], note=f"Guild title {title_obj['name']}")
+            conn.execute("INSERT INTO guild_titles (guild_id, title_id, unlocked_at) VALUES (?, ?, ?)", (guild_id, title_obj["id"], self._ts_now()))
+            conn.execute("UPDATE guilds SET guild_title_id = ? WHERE id = ?", (title_obj["id"], guild_id))
+            return "ok", self._load_guild_dict(conn, guild_id)
+
+    async def buy_guild_title(self, actor_id: str, guild_id: int, title_obj: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_buy_guild_title, actor_id, guild_id, title_obj)
+
+    def _sync_set_guild_title(self, actor_id: str, guild_id: int, title_id: str) -> tuple[str, dict[str, Any] | None]:
+        with self._tx() as conn:
+            g = conn.execute("SELECT leader_id FROM guilds WHERE id = ?", (guild_id,)).fetchone()
+            if not g or g["leader_id"] != actor_id:
+                return "forbidden", None
+            if title_id != "GT1" and not conn.execute("SELECT 1 FROM guild_titles WHERE guild_id = ? AND title_id = ?", (guild_id, title_id)).fetchone():
+                return "locked", None
+            conn.execute("UPDATE guilds SET guild_title_id = ? WHERE id = ?", (title_id, guild_id))
+            return "ok", self._load_guild_dict(conn, guild_id)
+
+    async def set_guild_title(self, actor_id: str, guild_id: int, title_id: str) -> tuple[str, dict[str, Any] | None]:
+        return await asyncio.to_thread(self._sync_set_guild_title, actor_id, guild_id, title_id)
+
+    # --- Owner Gift, Ledger History, Stats, Hot Backup, Group XP ---
+
+    def _sync_grant_gift(self, target_id: str, amount: int) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            if not conn.execute("SELECT 1 FROM users WHERE telegram_id = ?", (target_id,)).fetchone():
+                return None
+            conn.execute("UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?", (amount, self._ts_now(), target_id))
+            self._log_txn(conn, "gift", target_id, amount, note="Owner gift (0% tax)")
+            return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (target_id,)).fetchone())
+
+    async def grant_gift(self, target_id: str, amount: int) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._sync_grant_gift, target_id, amount)
+
+    def _sync_get_user_transactions(self, tid: str, limit: int = 8) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        with self._lock:
+            rows = conn.execute(
+                "SELECT txn_ref, kind, amount, tax, note, created_at FROM transactions WHERE actor_id = ? ORDER BY id DESC LIMIT ?",
+                (str(tid), limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_user_transactions(self, tid: str, limit: int = 8) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_get_user_transactions, tid, limit)
+
+    def _sync_get_admin_stats(self) -> dict[str, Any]:
+        conn = self._require_conn()
+        with self._lock:
+            users_cnt, total_bal = conn.execute("SELECT COUNT(*), COALESCE(SUM(balance), 0) FROM users WHERE telegram_id != ?", (ANON_GROUP_ID,)).fetchone()
+            guilds_cnt = conn.execute("SELECT COUNT(*) FROM guilds").fetchone()[0]
+            txns_cnt = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            vault = conn.execute("SELECT int_value FROM global_state WHERE key = 'vault'").fetchone()[0]
+            db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+            wal_path = self.db_path.with_name(self.db_path.name + "-wal")
+            if wal_path.exists():
+                db_bytes += wal_path.stat().st_size
+            return {
+                "users": users_cnt,
+                "total_balance": total_bal,
+                "guilds": guilds_cnt,
+                "txns": txns_cnt,
+                "vault": vault,
+                "db_bytes": db_bytes,
+            }
+
+    async def get_admin_stats(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync_get_admin_stats)
+
+    def _sync_backup_to(self, dest_path: Path) -> Path:
+        conn = self._require_conn()
+        with self._lock:
+            dest = sqlite3.connect(str(dest_path))
+            try:
+                conn.backup(dest)
+            finally:
+                dest.close()
+        return dest_path
+
+    async def backup_to(self, dest_path: Path) -> Path:
+        return await asyncio.to_thread(self._sync_backup_to, dest_path)
+
+    def _sync_record_msg_xp(self, tid: str) -> None:
+        today, this_week = get_today_ist(), get_week_key_ist()
+        with self._tx() as conn:
+            self._hydrate_rollover(conn, tid, today, this_week)
+            conn.execute(
+                "UPDATE users SET daily_msgs = daily_msgs + 1, weekly_msgs = weekly_msgs + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                (CONFIG["XP"]["MSG"], self._ts_now(), tid),
+            )
+
+    async def record_msg_xp(self, tg_user: TgUser) -> None:
+        await self.get_user(tg_user)
+        await asyncio.to_thread(self._sync_record_msg_xp, str(tg_user.id))
 
 
 # ============================================================================
-# 5. RATE LIMITING, CONCURRENCY LOCKS, AUTO-DELETE & SESSION STORE
+# 5. RATE LIMITING, AUTO-DELETE & SESSION STORE
 # ============================================================================
 
 class RateLimiter:
-    """Simple per-user monotonic cooldown guard against command/spam floods."""
+    """Sliding-window monotonic cooldown limiter per user."""
 
     def __init__(self, cooldown_sec: float) -> None:
-        self._cooldown = cooldown_sec
-        self._last_hit: dict[str, float] = {}
+        self._cd = cooldown_sec
+        self._hits: dict[str, float] = {}
 
-    def allow(self, key: str, custom_cooldown: float | None = None) -> bool:
-        """Return True and record hit if cooldown has elapsed."""
-        cd = self._cooldown if custom_cooldown is None else custom_cooldown
-        if cd <= 0:
+    def allow(self, key: str) -> bool:
+        if self._cd <= 0:
             return True
         now = time.monotonic()
-        prev = self._last_hit.get(key, 0.0)
-        if now - prev < cd:
+        if now - self._hits.get(key, 0.0) < self._cd:
             return False
-        self._last_hit[key] = now
-        if len(self._last_hit) > 50_000:
+        self._hits[key] = now
+        if len(self._hits) > 50_000:
             cutoff = now - 300.0
-            self._last_hit = {k: v for k, v in self._last_hit.items() if v >= cutoff}
+            self._hits = {k: v for k, v in self._hits.items() if v >= cutoff}
         return True
 
 
 class AutoDeleteManager:
-    """Track non-game message auto-delete tasks and cancel cleanly on shutdown."""
+    """Track non-game message auto-delete tasks and cancel cleanly on exit."""
 
     def __init__(self) -> None:
         self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
 
     def clear(self, chat_id: int | None, message_id: int | None) -> None:
-        """Cancel a scheduled deletion for a specific message if present."""
         if not chat_id or not message_id:
             return
         task = self._tasks.pop((chat_id, message_id), None)
         if task and not task.done():
             task.cancel()
 
-    def schedule(self, app: Application, chat_id: int, message_id: int, delay_sec: float | None = None) -> None:
-        """Schedule (or reset) message auto-deletion after inactivity."""
-        delay = float(CONFIG["AUTO_DELETE_SEC"] if delay_sec is None else delay_sec)
+    def schedule(self, app: Application, chat_id: int, message_id: int, delay: float | None = None) -> None:
         self.clear(chat_id, message_id)
+        wait_s = float(CONFIG["AUTO_DELETE_SEC"] if delay is None else delay)
 
         async def _worker() -> None:
             try:
-                await asyncio.sleep(delay)
+                await asyncio.sleep(wait_s)
                 await app.bot.delete_message(chat_id=chat_id, message_id=message_id)
-            except asyncio.CancelledError:
-                return
-            except (BadRequest, Forbidden, NetworkError, TimedOut):
+            except (asyncio.CancelledError, BadRequest, Forbidden, NetworkError, TimedOut):
                 return
             finally:
                 self._tasks.pop((chat_id, message_id), None)
 
         self._tasks[(chat_id, message_id)] = asyncio.create_task(_worker())
 
-    def track(self, app: Application, msg: Message | None, delay_sec: float | None = None) -> Message | None:
-        """Convenience wrapper accepting a Telegram Message object."""
+    def track(self, app: Application, msg: Message | None) -> None:
         if msg is not None:
-            self.schedule(app, msg.chat_id, msg.message_id, delay_sec)
-        return msg
+            self.schedule(app, msg.chat_id, msg.message_id)
 
-    def touch_query(self, app: Application, update: Update, delay_sec: float | None = None) -> None:
-        """Reset auto-delete countdown when a user interacts with an inline card."""
+    def touch_query(self, app: Application, update: Update) -> None:
         msg = update.callback_query.message if update.callback_query else None
         if isinstance(msg, Message):
-            self.schedule(app, msg.chat_id, msg.message_id, delay_sec)
+            self.schedule(app, msg.chat_id, msg.message_id)
 
     async def shutdown(self) -> None:
-        """Cancel all pending auto-delete tasks cleanly."""
         tasks = list(self._tasks.values())
         self._tasks.clear()
-        for task in tasks:
-            task.cancel()
+        for t in tasks:
+            t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @dataclass
 class SessionStore:
-    """In-memory active game sessions, pending transfers, invites, and locks."""
+    """In-memory active game sessions, invites, locks, and rate limiters."""
 
+    cooldown_sec: float = 1.0
     active_mines: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_attacks: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_quizzes: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_transfers: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_guild_invites: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_locks: set[str] = field(default_factory=set)
-    command_limiter: RateLimiter = field(default_factory=lambda: RateLimiter(SETTINGS.command_cooldown_sec))
-    xp_limiter: RateLimiter = field(default_factory=lambda: RateLimiter(CONFIG["MSG_COOLDOWN_SEC"]))
     auto_delete: AutoDeleteManager = field(default_factory=AutoDeleteManager)
+    command_limiter: RateLimiter = field(init=False)
+    xp_limiter: RateLimiter = field(init=False)
 
-    def find_user_active_duel(self, telegram_id: str) -> dict[str, Any] | None:
-        """Return any pending or in-progress duel involving telegram_id."""
-        for duel in self.active_attacks.values():
-            if telegram_id in (duel["p1Id"], duel["p2Id"]) and duel["status"] in ("pending", "locking", "playing"):
-                return duel
-        return None
+    def __post_init__(self) -> None:
+        self.command_limiter = RateLimiter(self.cooldown_sec)
+        self.xp_limiter = RateLimiter(CONFIG["MSG_COOLDOWN_SEC"])
 
-    def find_user_pending_transfer(self, telegram_id: str) -> dict[str, Any] | None:
-        """Return any unconfirmed transfer initiated by telegram_id."""
-        for txn in self.active_transfers.values():
-            if txn["senderId"] == telegram_id and txn["status"] == "pending":
-                return txn
-        return None
+    def find_active_duel(self, tid: str) -> dict[str, Any] | None:
+        return next(
+            (d for d in self.active_attacks.values() if tid in (d["p1Id"], d["p2Id"]) and d["status"] in ("pending", "locking", "playing")),
+            None,
+        )
 
-    def cleanup_guild_invites(self) -> None:
-        """Prune expired guild invitations."""
+    def find_pending_transfer(self, tid: str) -> dict[str, Any] | None:
+        return next((t for t in self.active_transfers.values() if t["senderId"] == tid and t["status"] == "pending"), None)
+
+    def cleanup_invites(self) -> None:
         now = time.monotonic()
-        expired = [k for k, v in self.active_guild_invites.items() if now - v["created_at"] >= CONFIG["GUILD_INVITE_EXPIRE_SEC"]]
-        for key in expired:
-            self.active_guild_invites.pop(key, None)
+        for k in [k for k, v in self.active_guild_invites.items() if now - v["created_at"] >= CONFIG["GUILD_INVITE_EXPIRE_SEC"]]:
+            self.active_guild_invites.pop(k, None)
+
+
+@dataclass
+class BotRuntime:
+    """Container holding live Settings, SQLiteDatabase, SessionStore, and logger."""
+
+    settings: Settings
+    db: SQLiteDatabase
+    sessions: SessionStore
+    log: logging.Logger
+
+
+# Populated inside build_application() / main() so importing this module for tests is side-effect free!
+RT: BotRuntime | None = None
+
+
+def rt() -> BotRuntime:
+    if RT is None:
+        raise RuntimeError("BotRuntime has not been initialized.")
+    return RT
 
 
 # ============================================================================
 # 6. TELEGRAM RESILIENCE HELPERS
 # ============================================================================
 
+def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(rows)
+
+
+def btn(label: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(label, callback_data=data)
+
+
 async def with_retry(coro_factory: Callable[[], Awaitable[Any]], retries: int = 2) -> Any:
-    """Retry transient Telegram RetryAfter / TimedOut errors gracefully."""
+    """Retry transient Telegram RetryAfter / TimedOut / NetworkError responses."""
     for attempt in range(retries + 1):
         try:
             return await coro_factory()
         except RetryAfter as exc:
             if attempt >= retries:
                 raise
-            wait_sec = min(float(exc.retry_after) + 0.3, 10.0)
-            logger.warning("Telegram RetryAfter %.1fs (attempt %d).", wait_sec, attempt + 1)
-            await asyncio.sleep(wait_sec)
+            wait_s = min(float(exc.retry_after) + 0.3, 10.0)
+            rt().log.warning("RetryAfter %.1fs (attempt %d)", wait_s, attempt + 1)
+            await asyncio.sleep(wait_s)
         except (TimedOut, NetworkError):
             if attempt >= retries:
                 raise
@@ -883,36 +1566,34 @@ async def safe_reply(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
+    markup: InlineKeyboardMarkup | None = None,
     *,
     auto_delete: bool = False,
     reply_to_msg: bool = True,
 ) -> Message | None:
-    """Send an HTML reply resiliently, optionally tracking it for auto-deletion."""
     msg = update.effective_message
     if msg is None:
         return None
-    reply_to_id = msg.message_id if (reply_to_msg and update.callback_query is None) else None
+    reply_id = msg.message_id if (reply_to_msg and update.callback_query is None) else None
     try:
         sent = await with_retry(
             lambda: context.bot.send_message(
                 chat_id=msg.chat_id,
                 text=text,
                 parse_mode=ParseMode.HTML,
-                reply_markup=reply_markup,
-                reply_to_message_id=reply_to_id,
+                reply_markup=markup,
+                reply_to_message_id=reply_id,
             )
         )
         if auto_delete:
-            SESSIONS.auto_delete.track(context.application, sent)
+            rt().sessions.auto_delete.track(context.application, sent)
         return sent
     except (BadRequest, Forbidden) as exc:
-        logger.debug("safe_reply fallback/skip: %s", exc)
+        rt().log.debug("safe_reply skipped: %s", exc)
         return None
 
 
 async def safe_answer(query: Any, text: str | None = None, show_alert: bool = False) -> None:
-    """Answer a callback query while ignoring already-expired query errors."""
     try:
         await query.answer(text=text, show_alert=show_alert)
     except (BadRequest, TimedOut, NetworkError):
@@ -923,92 +1604,63 @@ async def safe_edit(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
+    markup: InlineKeyboardMarkup | None = None,
     toast: str = "↻ Live data updated!",
     *,
     touch_auto_delete: bool = True,
 ) -> None:
-    """Edit callback message text (or caption for photos) with clean fallback."""
     query = update.callback_query
     if query is None:
         return
     try:
         msg = query.message
         if isinstance(msg, Message) and msg.photo:
-            await with_retry(
-                lambda: query.edit_message_caption(
-                    caption=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
-                )
-            )
+            await with_retry(lambda: query.edit_message_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=markup))
         else:
-            await with_retry(
-                lambda: query.edit_message_text(
-                    text=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
-                )
-            )
+            await with_retry(lambda: query.edit_message_text(text=text, parse_mode=ParseMode.HTML, reply_markup=markup))
         if touch_auto_delete:
-            SESSIONS.auto_delete.touch_query(context.application, update)
+            rt().sessions.auto_delete.touch_query(context.application, update)
         await safe_answer(query, toast)
     except BadRequest as exc:
         if "message is not modified" in str(exc).lower():
             if touch_auto_delete:
-                SESSIONS.auto_delete.touch_query(context.application, update)
+                rt().sessions.auto_delete.touch_query(context.application, update)
             await safe_answer(query, "✅ Already isi page par hain!")
         else:
-            logger.debug("safe_edit BadRequest: %s", exc)
             await safe_answer(query)
 
 
-async def cleanup_expired_duels(app: Application) -> None:
-    """Expire stale pending duels and refund both players on play timeout."""
-    now = time.monotonic()
-    expired_pending: list[dict[str, Any]] = []
-    expired_playing: list[dict[str, Any]] = []
+def allow_cmd(update: Update) -> bool:
+    u = update.effective_user
+    if is_anonymous_group_actor(u):
+        return False
+    return rt().sessions.command_limiter.allow(str(u.id))
 
-    for duel_id, duel in list(SESSIONS.active_attacks.items()):
+
+async def cleanup_expired_duels(app: Application) -> None:
+    now = time.monotonic()
+    for duel_id, duel in list(rt().sessions.active_attacks.items()):
         if duel["status"] == "pending" and now - duel["created_at"] >= CONFIG["ATTACK_PENDING_EXPIRE_SEC"]:
             duel["status"] = "expired"
-            SESSIONS.active_attacks.pop(duel_id, None)
-            expired_pending.append(duel)
-        elif (
-            duel["status"] == "playing"
-            and not duel.get("rolling")
-            and now - duel.get("last_action_at", duel["created_at"]) >= CONFIG["ATTACK_PLAY_TIMEOUT_SEC"]
-        ):
-            duel["status"] = "expired"
-            SESSIONS.active_attacks.pop(duel_id, None)
-            expired_playing.append(duel)
-
-    for duel in expired_pending:
-        if duel.get("chatId") and duel.get("msgId"):
+            rt().sessions.active_attacks.pop(duel_id, None)
             try:
                 await app.bot.edit_message_text(
                     chat_id=duel["chatId"],
                     message_id=duel["msgId"],
-                    text=(
-                        f"『 ⌛ <b>{sb('DUEL EXPIRED')}</b> 』\n{MID_DIV}\n"
-                        f"<i>{esc(trim_name(duel['p2Name'], 16))} ne time par respond nahi kiya — limit &amp; balance safe.</i>"
-                    ),
+                    text=f"『 ⌛ <b>{sb('DUEL EXPIRED')}</b> 』\n{MID_DIV}\n<i>{esc(trim_name(duel['p2Name'], 16))} ne time par respond nahi kiya — balance safe.</i>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception:
                 pass
-
-    for duel in expired_playing:
-        await asyncio.gather(
-            DB.users.update_one({"telegramId": duel["p1Id"]}, {"$inc": {"balance": duel.get("p1Stake", 0)}}),
-            DB.users.update_one({"telegramId": duel["p2Id"]}, {"$inc": {"balance": duel.get("p2Stake", 0)}}),
-            return_exceptions=True,
-        )
-        if duel.get("chatId") and duel.get("msgId"):
+        elif duel["status"] == "playing" and not duel.get("rolling") and now - duel["last_action_at"] >= CONFIG["ATTACK_PLAY_TIMEOUT_SEC"]:
+            duel["status"] = "expired"
+            rt().sessions.active_attacks.pop(duel_id, None)
+            await rt().db.refund_attack_duel(duel["p1Id"], duel.get("p1Stake", 0), duel["p2Id"], duel.get("p2Stake", 0))
             try:
                 await app.bot.edit_message_text(
                     chat_id=duel["chatId"],
                     message_id=duel["msgId"],
-                    text=(
-                        f"『 ⌛ <b>{sb('DUEL TIMEOUT')}</b> 』\n{MID_DIV}\n"
-                        "<i>Inactivity ki wajah se duel band ho gaya — dono ke 25% stakes refund ho gaye.</i>"
-                    ),
+                    text=f"『 ⌛ <b>{sb('DUEL TIMEOUT')}</b> 』\n{MID_DIV}\n<i>Inactivity timeout — dono ke 25% stakes refund ho gaye.</i>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception:
@@ -1016,50 +1668,23 @@ async def cleanup_expired_duels(app: Application) -> None:
 
 
 async def cleanup_expired_transfers(app: Application) -> None:
-    """Expire unconfirmed transfer tickets older than 2 minutes."""
     now = time.monotonic()
-    for txn_id, txn in list(SESSIONS.active_transfers.items()):
+    for txn_id, txn in list(rt().sessions.active_transfers.items()):
         if txn["status"] == "pending" and now - txn["created_at"] >= CONFIG["TRANSFER_CONFIRM_EXPIRE_SEC"]:
             txn["status"] = "expired"
-            SESSIONS.active_transfers.pop(txn_id, None)
+            rt().sessions.active_transfers.pop(txn_id, None)
             if txn.get("chatId") and txn.get("msgId"):
-                SESSIONS.auto_delete.clear(txn["chatId"], txn["msgId"])
+                rt().sessions.auto_delete.clear(txn["chatId"], txn["msgId"])
                 try:
                     await app.bot.edit_message_text(
                         chat_id=txn["chatId"],
                         message_id=txn["msgId"],
-                        text=(
-                            f"『 ⌛ <b>{sb('TRANSFER EXPIRED')}</b> 』\n{MID_DIV}\n"
-                            f"<i><code>#{txn['id']}</code> · 2 min me confirm nahi hua — koi $ nahi kata.</i>"
-                        ),
+                        text=f"『 ⌛ <b>{sb('TRANSFER EXPIRED')}</b> 』\n{MID_DIV}\n<i><code>#{txn['id']}</code> · 2 min me confirm nahi hua — koi $ nahi kata.</i>",
                         parse_mode=ParseMode.HTML,
                     )
-                    SESSIONS.auto_delete.schedule(app, txn["chatId"], txn["msgId"])
+                    rt().sessions.auto_delete.schedule(app, txn["chatId"], txn["msgId"])
                 except Exception:
                     pass
-
-
-# Module-level singletons (initialized in main / post_init)
-DB = Database(SETTINGS.mongo_uri, SETTINGS.mongo_db_name)
-SESSIONS = SessionStore()
-
-
-def allow_command(update: Update) -> bool:
-    """Reject anonymous group admins and enforce per-user command rate limiting."""
-    user = update.effective_user
-    if is_anonymous_group_actor(user):
-        return False
-    return SESSIONS.command_limiter.allow(str(user.id))
-
-
-def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
-    """Shorthand builder for InlineKeyboardMarkup."""
-    return InlineKeyboardMarkup(rows)
-
-
-def btn(label: str, callback_data: str) -> InlineKeyboardButton:
-    """Shorthand builder for a callback button."""
-    return InlineKeyboardButton(label, callback_data=callback_data)
 
 
 # ============================================================================
@@ -1067,419 +1692,280 @@ def btn(label: str, callback_data: str) -> InlineKeyboardButton:
 # ============================================================================
 
 async def build_start_view(user: dict[str, Any], bot_username: str | None) -> tuple[str, InlineKeyboardMarkup]:
-    """Render the main /start dashboard with live MongoDB stats."""
-    this_week = get_week_key_ist()
-    weekly = user.get("weekly") or {}
-    weekly_msgs = int(weekly.get("msgs") or 0) if weekly.get("weekKey") == this_week else 0
-    pos, total_users = await asyncio.gather(
-        DB.get_global_rank(user),
-        DB.users.count_documents(EXCLUDED_USER_FILTER),
-    )
-    lv = get_level_info(user.get("xp", 0))
-
+    snap = await rt().db.get_rank_snapshot(user["telegram_id"])
+    lv = get_level_info(snap.get("xp", 0))
     text = (
-        f"● <b>{sb('ANIVERSE ARENA')}</b>\n"
-        f"{TOP_DIV}\n"
-        f"<i>Welcome {esc(user['name'])} — the multiverse arena starts right here.</i>\n"
+        f"● <b>{sb('ANIVERSE ARENA')}</b>\n{TOP_DIV}\n"
+        f"<i>Welcome {esc(snap['name'])} — powered by fast ACID SQLite 3.</i>\n"
         f"➤ <b>{sc('level')}</b> › Lv. {lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
-        f"➤ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>\n"
-        f"➤ <b>{sc('global')}</b> › #{pos} / {total_users}\n"
-        f"➤ <b>{sc('cards')}</b> › {len(user.get('cards', []))} owned\n"
-        f"➤ <b>{sc('record')}</b> › {user['wins']}W / {user['losses']}L <i>({weekly_msgs} wk msgs)</i>\n"
+        f"➤ <b>{sc('balance')}</b> › <code>${fmt(snap['balance'])}</code>\n"
+        f"➤ <b>{sc('global')}</b> › #{snap['global_pos']} / {snap['total_users']}\n"
+        f"➤ <b>{sc('streak')}</b> › 🔥 <code>{snap['checkin_streak']}</code> day(s)\n"
+        f"➤ <b>{sc('record')}</b> › {snap['wins']}W / {snap['losses']}L <i>({snap['weekly_msgs_cur']} wk msgs)</i>\n"
         f"{MID_DIV}\n"
-        f"💬 <b>{sc('how to play')}</b>\n"
-        "<blockquote>• Claim daily <b>$1,000</b> free with /checkin\n"
-        "• Play /dice, /jackpot, /bid &amp; /quiz to grow your <b>$</b> &amp; <b>Level</b>\n"
-        "• Shop anime titles in /store &amp; manage /guild in DM\n"
-        "• /auction &amp; /trade — <i>coming soon!</i></blockquote>\n"
+        f"💬 <b>{sc('quick guide')}</b>\n"
+        "<blockquote>• Daily <b>/checkin</b> pays <b>$1,000 + streak bonus</b>\n"
+        "• Play /dice, /jackpot, /bid, /quiz &amp; /attack\n"
+        "• Check /bal &amp; /history ledger anytime\n"
+        "• Shop titles in /store &amp; manage /guild in DM</blockquote>\n"
         f"{MID_DIV}\n"
-        f"⚔️ <b>{sc('explore')}</b>\n"
-        "🎁 /checkin · 🎲 /dice · 🎰 /jackpot\n"
-        "💣 /bid · ⚔️ /attack · 🧠 /quiz\n"
-        "🛡️ /guild · 🛍️ /store · 💸 /transfer\n"
-        "🏛️ /auction <i>(soon)</i> · 🛒 /trade <i>(soon)</i>\n"
+        "🎁 /checkin · 💰 /bal · 📜 /history\n"
+        "🎲 /dice · 🎰 /jackpot · 💣 /bid · 🧠 /quiz\n"
+        "⚔️ /attack · 💸 /transfer · 🛡️ /guild · 🛍️ /store\n"
         "👤 /rank · 🏆 /leaderboard · 📖 /guide"
     )
-
     rows = [
         [btn(f"✦ {sc('guide')} ✦", "act_guide"), btn(f"✦ 👤 {sc('profile')} ✦", "act_rank")],
         [btn(f"✦ 🎁 {sc('check-in')} ✦", "act_checkin"), btn(f"✦ 🛍️ {sc('store')} ✦", "act_store")],
-        [btn(f"✦ 🏛️ {sc('auction')} · {sc('soon')} ✦", "act_auction"), btn(f"✦ 🛒 {sc('trade')} · {sc('soon')} ✦", "act_trade")],
+        [btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"✦ 📜 {sc('history')} ✦", "act_history")],
         [btn(f"✦ 💣 {sc('play bid')} ✦", "act_open_bid"), btn(f"✦ 🧠 {sc('play quiz')} ✦", "act_open_quiz")],
-        [btn(f"✦ 🏆 {sc('leaderboard')} ✦", "act_lb"), btn(f"↻ {sc('refresh')}", f"ref_start_{user['telegramId']}")],
+        [btn(f"✦ 🏆 {sc('leaderboard')} ✦", "act_lb"), btn(f"↻ {sc('refresh')}", f"ref_start_{user['telegram_id']}")],
     ]
     if bot_username:
         rows.append([
-            InlineKeyboardButton(f"✦ 🛡️ {sc('go to anime chat bot')} ✦", url=f"https://t.me/{bot_username}?start=guild"),
+            InlineKeyboardButton(f"✦ 🛡️ {sc('manage guild dm')} ✦", url=f"https://t.me/{bot_username}?start=guild"),
             InlineKeyboardButton(f"✦ + {sc('add to group')} ✦", url=f"https://t.me/{bot_username}?startgroup=true"),
         ])
     return text, kb(rows)
 
 
-async def build_rank_view(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """Render live DP /rank profile card."""
-    today = get_today_ist()
-    this_week = get_week_key_ist()
-    daily = user.get("daily") or {}
-    weekly = user.get("weekly") or {}
-    today_msgs = int(daily.get("msgs") or 0) if daily.get("date") == today else 0
-    weekly_msgs = int(weekly.get("msgs") or 0) if weekly.get("weekKey") == this_week else 0
-
-    pos, total_users = await asyncio.gather(
-        DB.get_global_rank(user),
-        DB.users.count_documents(EXCLUDED_USER_FILTER),
-    )
-    today_higher = (
-        await DB.users.count_documents({**EXCLUDED_USER_FILTER, "daily.date": today, "daily.msgs": {"$gt": today_msgs}})
-        if today_msgs > 0 else None
-    )
-    weekly_higher = (
-        await DB.users.count_documents({**EXCLUDED_USER_FILTER, "weekly.weekKey": this_week, "weekly.msgs": {"$gt": weekly_msgs}})
-        if weekly_msgs > 0 else None
-    )
-
-    lv = get_level_info(user.get("xp", 0))
-    title = get_display_title(user)
-    bar = build_progress_bar(lv["currentXp"], lv["neededXp"])
-    username_text = f"@{esc(user['username'])}" if user.get("username") else "None"
-    today_rank = f"Rank #{today_higher + 1}" if today_higher is not None else "Unranked"
-    weekly_rank = f"Rank #{weekly_higher + 1}" if weekly_higher is not None else "Unranked"
-    display_name = esc(sb((user.get("name") or "PLAYER").upper()))
-    cards_count = len(user.get("cards") or [])
-
+async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
+    u = await rt().db.get_rank_snapshot(tid)
+    lv = get_level_info(u.get("xp", 0))
+    uname = f"@{esc(u['username'])}" if u.get("username") else "None"
+    t_rank = f"Rank #{u['today_rank']}" if u["today_rank"] else "Unranked"
+    w_rank = f"Rank #{u['weekly_rank']}" if u["weekly_rank"] else "Unranked"
+    cards_n = len(u.get("cards", []))
     text = (
-        f"《 ⚡ <b>{display_name}</b> 》\n"
-        f"{TOP_DIV}\n"
-        f"<b>{sc('id')}</b> <code>{user['telegramId']}</code>\n"
-        f"➤ <b>{sc('user')}</b> › {username_text}\n"
-        f"➤ <b>{sc('title')}</b> › {esc(title)}\n"
-        f"➤ <b>{sc('global')}</b> › #{pos} / {total_users}\n"
-        f"{MID_DIV}\n"
-        f"➤ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>\n"
-        f"➤ <b>{sc('cards')}</b> › {cards_count} owned\n"
-        f"➤ <b>{sc('bid winning')}</b> › {format_win_rate(user.get('bidWins', 0), user.get('bidLosses', 0))}\n"
-        f"➤ <b>{sc('attack winning')}</b> › {format_win_rate(user.get('attackWins', 0), user.get('attackLosses', 0))}\n"
-        f"{MID_DIV}\n"
+        f"《 ⚡ <b>{esc(sb((u['name'] or 'PLAYER').upper()))}</b> 》\n{TOP_DIV}\n"
+        f"<b>{sc('id')}</b> <code>{u['telegram_id']}</code>\n"
+        f"➤ <b>{sc('user')}</b> › {uname}\n"
+        f"➤ <b>{sc('title')}</b> › {esc(get_display_title(u['equipped_title']))}\n"
+        f"➤ <b>{sc('global')}</b> › #{u['global_pos']} / {u['total_users']}\n{MID_DIV}\n"
+        f"➤ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code>\n"
+        f"➤ <b>{sc('streak')}</b> › 🔥 <code>{u['checkin_streak']}</code> day(s)\n"
+        f"➤ <b>{sc('cards')}</b> › {cards_n} owned\n"
+        f"➤ <b>{sc('bid win')}</b> › {format_win_rate(u['bid_wins'], u['bid_losses'])}\n"
+        f"➤ <b>{sc('attack win')}</b> › {format_win_rate(u['attack_wins'], u['attack_losses'])}\n{MID_DIV}\n"
         f"➤ <b>{sc('level')}</b> › Lv. {lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
-        f"{bar}\n"
-        f"{MID_DIV}\n"
-        f"➤ <b>{sc('today')}</b> › <code>{today_msgs}</code> msgs · <i>{today_rank}</i>\n"
-        f"➤ <b>{sc('weekly')}</b> › <code>{weekly_msgs}</code> msgs · <i>{weekly_rank}</i>\n"
-        f"{MID_DIV}\n"
-        f"<i>{sc('aniverse arena · live profile')}</i>"
+        f"{build_progress_bar(lv['currentXp'], lv['neededXp'])}\n{MID_DIV}\n"
+        f"➤ <b>{sc('today')}</b> › <code>{u['today_msgs']}</code> msgs · <i>{t_rank}</i>\n"
+        f"➤ <b>{sc('weekly')}</b> › <code>{u['weekly_msgs_cur']}</code> msgs · <i>{w_rank}</i>\n{MID_DIV}\n"
+        f"<i>{sc('aniverse arena · sqlite3 live profile')}</i>"
     )
     markup = kb([
-        [btn(f"✦ 🃏 {sc('cards')} ({cards_count}) ✦", f"rank_cards_{user['telegramId']}"), btn(f"✦ 🛍️ {sc('store')} ✦", "act_store")],
-        [btn(f"✦ 🏆 {sc('top')} ✦", "act_lb"), btn(f"↻ {sc('refresh')}", f"ref_rank_{user['telegramId']}")],
+        [btn(f"✦ 🃏 {sc('cards')} ({cards_n}) ✦", f"rank_cards_{tid}"), btn(f"✦ 📜 {sc('ledger')} ✦", "act_history")],
+        [btn(f"✦ 🛍️ {sc('store')} ✦", "act_store"), btn(f"↻ {sc('refresh')}", f"ref_rank_{tid}")],
     ])
     return text, markup
 
 
-def build_lb_keyboard(page: int) -> InlineKeyboardMarkup:
-    """Build navigation keyboard for the 3-page leaderboard."""
+async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
+    u = await rt().db.get_rank_snapshot(tid)
+    vault = await rt().db.get_vault()
+    dice_l = max(0, CONFIG["DICE_DAILY_LIMIT"] - u["daily_dice_used"])
+    jp_l = max(0, CONFIG["JACKPOT_DAILY_LIMIT"] - u["daily_jackpot_used"])
+    qz_l = max(0, CONFIG["QUIZ_DAILY_LIMIT"] - u["daily_quiz_used"])
+    atk_l = max(0, CONFIG["ATTACK_DAILY_LIMIT"] - u["daily_attack_used"])
+    text = (
+        f"『 💰 <b>{sb('WALLET')}</b> 』\n{TOP_DIV}\n"
+        f"▸ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code>\n"
+        f"▸ <b>{sc('rank')}</b> › #{u['global_pos']} / {u['total_users']}\n"
+        f"▸ <b>{sc('streak')}</b> › 🔥 <code>{u['checkin_streak']}</code> day(s) · "
+        f"{'✅ Claimed' if u['daily_checked_in'] else '🎁 Ready'}\n"
+        f"▸ <b>{sc('vault')}</b> › <code>${fmt(vault)}</code>\n{MID_DIV}\n"
+        f"<b>{sc('today quotas left')}</b> <i>(reset {get_time_until_midnight_ist()})</i>\n"
+        f"🎲 Dice: <code>{dice_l}/{CONFIG['DICE_DAILY_LIMIT']}</code> · 🎰 Jackpot: <code>{jp_l}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>\n"
+        f"🧠 Quiz: <code>{qz_l}/{CONFIG['QUIZ_DAILY_LIMIT']}</code> · ⚔️ Attack: <code>{atk_l}/{CONFIG['ATTACK_DAILY_LIMIT']}</code>"
+    )
+    markup = kb([[btn(f"✦ 📜 {sc('history')} ✦", "act_history"), btn(f"✦ 🎁 {sc('check-in')} ✦", "act_checkin")]])
+    return text, markup
+
+
+async def build_history_view(tid: str, name: str) -> tuple[str, InlineKeyboardMarkup]:
+    rows = await rt().db.get_user_transactions(tid, limit=8)
+    if not rows:
+        body = "<i>Abhi koi transaction recorded nahi hai.</i>"
+    else:
+        lines = []
+        for r in rows:
+            icon = LEDGER_ICONS.get(r["kind"], "•")
+            amt = int(r["amount"])
+            sign = f"+${fmt(amt)}" if amt >= 0 else f"-${fmt(abs(amt))}"
+            lines.append(f"{icon} <code>{sign}</code> · {esc(r['note'])}\n   <i>{r['txn_ref']} · {r['created_at']}</i>")
+        body = "\n".join(lines)
+    text = (
+        f"『 📜 <b>{sb('LEDGER HISTORY')}</b> 』\n{TOP_DIV}\n"
+        f"<i>{esc(trim_name(name, 16))} — last 8 verified SQLite records</i>\n{MID_DIV}\n{body}"
+    )
+    return text, kb([[btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"↻ {sc('refresh')}", "act_history")]])
+
+
+async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[str, InlineKeyboardMarkup]:
+    page = page_num if page_num in (1, 2, 3) else 1
+    data = await rt().db.get_leaderboard(page, caller_id)
     prev_p = 3 if page == 1 else page - 1
     next_p = 1 if page == 3 else page + 1
-    return kb([
-        [
-            btn(f"✦ ‹ {sc('prev')} ✦", f"lb_p_{prev_p}"),
-            btn(f"↻ {sc('page')} {page}/3", f"lb_p_{page}"),
-            btn(f"✦ {sc('next')} › ✦", f"lb_p_{next_p}"),
-        ],
+    markup = kb([
+        [btn(f"✦ ‹ {sc('prev')} ✦", f"lb_p_{prev_p}"), btn(f"↻ {sc('page')} {page}/3", f"lb_p_{page}"), btn(f"✦ {sc('next')} › ✦", f"lb_p_{next_p}")],
         [
             btn(f"• 💰 {sc('rich')}" if page == 1 else f"💰 {sc('rich')}", "lb_p_1"),
             btn(f"• 🛡️ {sc('guild')}" if page == 2 else f"🛡️ {sc('guild')}", "lb_p_2"),
             btn(f"• ⚡ {sc('level')}" if page == 3 else f"⚡ {sc('level')}", "lb_p_3"),
         ],
     ])
-
-
-async def build_leaderboard_view(page_num: int = 1, caller_id: int | str | None = None) -> tuple[str, InlineKeyboardMarkup]:
-    """Render page 1 (Richest), page 2 (Guilds), or page 3 (Level & XP)."""
-    page = page_num if page_num in (1, 2, 3) else 1
     ts = get_timestamp_ist()
-    markup = build_lb_keyboard(page)
-    valid_caller = caller_id is not None and str(caller_id) != ANON_GROUP_ID
-    caller = await DB.find_user_by_id(str(caller_id)) if valid_caller else None
-
     if page == 1:
-        top10 = await DB.users.find(EXCLUDED_USER_FILTER).sort([("balance", DESCENDING), ("xp", DESCENDING)]).limit(10).to_list(10)
-        total_users, state = await asyncio.gather(
-            DB.users.count_documents(EXCLUDED_USER_FILTER),
-            DB.get_global_state(),
-        )
-        lines = [
-            f"{rank_badge(i)} <b>{esc(trim_name(u.get('name'), 16))}</b> › <code>${fmt(u.get('balance', 0))}</code>"
-            for i, u in enumerate(top10)
-        ] or ["<i>Abhi koi player registered nahi hai.</i>"]
-        my_pos = await DB.get_global_rank(caller) if caller else "—"
-        my_bal = caller.get("balance", 0) if caller else 0
+        lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 16))}</b> › <code>${fmt(r['balance'])}</code>" for i, r in enumerate(data["rows"])] or ["<i>Abhi koi player nahi hai.</i>"]
         text = (
             f"● 💰 <b>{sb('RICHEST LEADERBOARD')}</b>\n{TOP_DIV}\n"
-            f"<i>top 10 richest players globally</i>\n" + "\n".join(lines) + f"\n{MID_DIV}\n"
-            f"📍 <b>{sc('your rank')}</b> › #{my_pos} / {total_users} · <code>${fmt(my_bal)}</code>\n"
-            f"🏦 <b>{sc('global vault')}</b> › <code>${fmt(state.get('vault', 0))}</code>\n"
-            f"<i>{sc('aniverse arena')} · {ts}</i>"
+            + "\n".join(lines) + f"\n{MID_DIV}\n"
+            f"📍 <b>{sc('your rank')}</b> › #{data['my_pos'] or '—'} / {data['total_users']} · <code>${fmt(data['my_val'])}</code>\n"
+            f"🏦 <b>{sc('global vault')}</b> › <code>${fmt(data['vault'])}</code>\n<i>{ts}</i>"
         )
-        return text, markup
-
-    if page == 2:
-        stats = await DB.get_guild_leaderboard()
-        top10 = stats[:10]
-        lines = []
-        for i, g in enumerate(top10):
-            gt = get_guild_title_obj(g)
-            lines.append(
-                f"{rank_badge(i)} {g.get('emoji') or '🛡️'} <b>{esc(trim_name(g.get('name'), 14))}</b> "
-                f"<i>({gt['emoji']} {gt['name']})</i>\n"
-                f"     👥 {g['memberCount']}/{CONFIG['GUILD_MAX_MEMBERS']} · <code>${fmt(g['combinedBalance'])}</code>"
-            )
-        if not lines:
-            lines = ["<i>Abhi koi guild create nahi hui hai.</i>", "<i>DM me /guild create &lt;name&gt; se guild banayein!</i>"]
-
-        my_guild_line = f"📍 <b>{sc('your guild')}</b> › None"
-        if caller and caller.get("guildId"):
-            idx = next((i for i, g in enumerate(stats) if str(g["_id"]) == str(caller["guildId"])), -1)
-            if idx != -1:
-                my_guild_line = (
-                    f"📍 <b>{sc('your guild')}</b> › #{idx + 1} / {len(stats)} · "
-                    f"<code>${fmt(stats[idx]['combinedBalance'])}</code>"
-                )
+    elif page == 2:
+        lines = [
+            f"{rank_badge(i)} {r['emoji']} <b>{esc(trim_name(r['name'], 14))}</b> <i>({find_guild_title(r['guild_title_id'])['emoji']} {find_guild_title(r['guild_title_id'])['name']})</i>\n"
+            f"     👥 {r['member_count']}/{CONFIG['GUILD_MAX_MEMBERS']} · <code>${fmt(r['combined_balance'])}</code>"
+            for i, r in enumerate(data["rows"])
+        ] or ["<i>Abhi koi guild create nahi hui hai.</i>"]
         text = (
             f"● 🛡️ <b>{sb('GUILD LEADERBOARD')}</b>\n{TOP_DIV}\n"
-            f"<i>ranked by combined members balance</i>\n" + "\n".join(lines) + f"\n{MID_DIV}\n"
-            f"{my_guild_line}\n🛡️ <b>{sc('total guilds')}</b> › {len(stats)}\n"
-            f"<i>{sc('aniverse arena')} · {ts}</i>"
+            + "\n".join(lines) + f"\n{MID_DIV}\n"
+            f"📍 <b>{sc('your guild')}</b> › {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) + ' · $' + fmt(data['my_val']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
         )
-        return text, markup
-
-    top10 = await DB.users.find(EXCLUDED_USER_FILTER).sort([("xp", DESCENDING), ("balance", DESCENDING)]).limit(10).to_list(10)
-    total_users = await DB.users.count_documents(EXCLUDED_USER_FILTER)
-    lines = []
-    for i, u in enumerate(top10):
-        lv = get_level_info(u.get("xp", 0))
-        lines.append(
-            f"{rank_badge(i)} <b>{esc(trim_name(u.get('name'), 14))}</b> › "
-            f"<b>Lv.{lv['level']}</b> <i>({fmt(u.get('xp', 0))} XP)</i>"
+    else:
+        lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 14))}</b> › <b>Lv.{get_level_info(r['xp'])['level']}</b> <i>({fmt(r['xp'])} XP)</i>" for i, r in enumerate(data["rows"])] or ["<i>Abhi koi player nahi hai.</i>"]
+        text = (
+            f"● ⚡ <b>{sb('LEVEL LEADERBOARD')}</b>\n{TOP_DIV}\n"
+            + "\n".join(lines) + f"\n{MID_DIV}\n"
+            f"📍 <b>{sc('your rank')}</b> › #{data['my_pos'] or '—'} / {data['total_users']} · <code>{fmt(data['my_val'])} XP</code>\n<i>{ts}</i>"
         )
-    if not lines:
-        lines = ["<i>Abhi koi player registered nahi hai.</i>"]
-    my_lv_pos = await DB.get_level_rank(caller) if caller else "—"
-    my_lv = get_level_info(caller.get("xp", 0) if caller else 0)
-    text = (
-        f"● ⚡ <b>{sb('LEVEL LEADERBOARD')}</b>\n{TOP_DIV}\n"
-        f"<i>top 10 players by level &amp; xp</i>\n" + "\n".join(lines) + f"\n{MID_DIV}\n"
-        f"📍 <b>{sc('your rank')}</b> › #{my_lv_pos} / {total_users} · Lv.{my_lv['level']} <i>({fmt(caller.get('xp', 0) if caller else 0)} XP)</i>\n"
-        f"👥 <b>{sc('players')}</b> › {total_users}\n"
-        f"<i>{sc('aniverse arena')} · {ts}</i>"
-    )
     return text, markup
 
 
 def build_guide_view(page_num: int = 1) -> tuple[str, InlineKeyboardMarkup]:
-    """Render the 4-page interactive command guide."""
     page = page_num if page_num in (1, 2, 3, 4) else 1
     prev_p = 4 if page == 1 else page - 1
     next_p = 1 if page == 4 else page + 1
     markup = kb([
         [btn(f"✦ ‹ {sc('prev')} ✦", f"gd_p_{prev_p}"), btn(f"{sc('page')} {page}/4", f"gd_p_{page}"), btn(f"✦ {sc('next')} › ✦", f"gd_p_{next_p}")],
-        [
-            btn(f"• 🏠 {sc('start')}" if page == 1 else f"🏠 {sc('start')}", "gd_p_1"),
-            btn(f"• 🎲 {sc('games')}" if page == 2 else f"🎲 {sc('games')}", "gd_p_2"),
-        ],
-        [
-            btn(f"• 🃏 {sc('pvp & cards')}" if page == 3 else f"🃏 {sc('pvp & cards')}", "gd_p_3"),
-            btn(f"• ⚡ {sc('level & rules')}" if page == 4 else f"⚡ {sc('level & rules')}", "gd_p_4"),
-        ],
+        [btn(f"• 🏠 {sc('start')}" if page == 1 else f"🏠 {sc('start')}", "gd_p_1"), btn(f"• 🎲 {sc('games')}" if page == 2 else f"🎲 {sc('games')}", "gd_p_2")],
+        [btn(f"• ⚔️ {sc('pvp & guild')}" if page == 3 else f"⚔️ {sc('pvp & guild')}", "gd_p_3"), btn(f"• ⚡ {sc('xp & rules')}" if page == 4 else f"⚡ {sc('xp & rules')}", "gd_p_4")],
     ])
-    tax_pct = get_transfer_tax_pct_text()
     if page == 1:
-        text = (
-            f"● 📖 <b>{sb('GUIDE — QUICK START')}</b>\n{TOP_DIV}\n<i>naye players ke liye easy start guide</i>\n\n"
-            f"🚀 <b>{sc('shuru kaise karein')}</b>\n"
-            "<blockquote>1. <b>/checkin</b> se apna pehla <b>$1,000</b> &amp; 50 XP lein\n"
-            "2. <b>/jackpot</b> aur <b>/quiz</b> khelkar balance badhayein\n"
-            "3. <b>/dice</b>, <b>/bid</b> &amp; <b>/attack</b> se dollar multiply karein\n"
-            "4. <b>/store</b> se titles lein &amp; <b>/guild</b> DM me manage karein</blockquote>\n"
-            f"{MID_DIV}\n📌 <b>{sc('core commands')}</b>\n"
-            "➤ <b>/start</b> › <i>main dashboard aur quick buttons</i>\n"
-            "➤ <b>/checkin</b> › <i>roz free</i> <code>$1,000</code> <i>+ 50 XP (1/day)</i>\n"
-            "➤ <b>/rank</b> › <i>DP profile, title, level &amp; msg rank</i>\n"
-            "➤ <b>/store</b> › <i>10 anime titles, artifacts, auras &amp; passes</i>\n"
-            f"➤ <b>/transfer</b> › <i>unlimited $ bhejein ({tax_pct} tax · min ${fmt(CONFIG['TRANSFER_MIN_AMOUNT'])})</i>\n"
-            "➤ <b>/leaderboard</b> › <i>Top 10 (Richest · Guild · Level)</i>\n"
-            f"{MID_DIV}\n<i>{sc('aniverse arena · page 1/4')}</i>"
+        body = (
+            f"● 📖 <b>{sb('GUIDE — QUICK START')}</b>\n{TOP_DIV}\n"
+            "<blockquote>1. <b>/checkin</b> (ya /daily) — $1,000 + streak bonus (+$100/day)\n"
+            "2. <b>/bal</b> — balance, streak &amp; daily quotas\n"
+            "3. <b>/history</b> — verified SQLite transaction ledger\n"
+            "4. <b>/store</b> &amp; <b>/guild</b> — titles, relics &amp; clans</blockquote>\n"
+            f"{MID_DIV}\n<i>Page 1/4 · Powered by SQLite 3 WAL</i>"
         )
     elif page == 2:
-        qm, bm = CONFIG["QUIZ_MULTIPLIERS"], CONFIG["BID_MODES"]
-        text = (
-            f"● 🎲 <b>{sb('GUIDE — BETTING GAMES')}</b>\n{TOP_DIV}\n<i>dollar ($) earn aur multiply karne ke games</i>\n\n"
-            f"🎲 <b>/dice 1000</b> · <i>{CONFIG['DICE_DAILY_LIMIT']}/day · Min: ${fmt(CONFIG['DICE_MIN_BET'])}</i>\n"
-            "<blockquote>Jo dice number aayega, bet utna multiply hoga\n(1 = 1x same return · 2 = 2x ... 6 = 6x win!)</blockquote>\n\n"
-            f"🎰 <b>/jackpot</b> · <i>{CONFIG['JACKPOT_DAILY_LIMIT']}/day · Free spin</i>\n"
-            "<blockquote>3 anime icons roll honge:\n3/3 match = <b>$50,000</b> · 2/3 match = <b>$20,000</b></blockquote>\n\n"
-            f"🧠 <b>/quiz easy 1000</b> · <i>{CONFIG['QUIZ_DAILY_LIMIT']}/day · Min: ${fmt(CONFIG['QUIZ_MIN_BET'])}</i>\n"
-            f"<blockquote>🟢 Easy: <b>{qm['easy']}x</b> · 🟡 Med: <b>{qm['medium']}x</b> · 🔴 Hard: <b>{qm['hard']}x</b>\n"
-            "<i>Syntax:</i> <code>/quiz [easy|medium|hard] [amount]</code></blockquote>\n\n"
-            f"💣 <b>/bid 1000 hard</b> · <i>Min: ${fmt(CONFIG['BID_MIN_BET'])} · Max: ${fmt(CONFIG['BID_MAX_BET'])}</i>\n"
-            f"<blockquote>🟢 Easy (1 Bomb): <b>+{bm['easy']['step_mult']:.1f}×/gem</b>\n"
-            f"🟡 Med (2 Bombs): <b>+{bm['medium']['step_mult']:.1f}×/gem</b>\n"
-            f"🔴 Hard (3 Bombs): <b>+{bm['hard']['step_mult']:.1f}×/gem</b>\n"
-            "<i>Syntax:</i> <code>/bid [amount] [easy|medium|hard]</code></blockquote>\n"
-            f"{MID_DIV}\n<i>{sc('aniverse arena · page 2/4')}</i>"
+        body = (
+            f"● 🎲 <b>{sb('GUIDE — GAMES')}</b>\n{TOP_DIV}\n"
+            f"🎲 <b>/dice 1000</b> · 1x–6x multiplier ({CONFIG['DICE_DAILY_LIMIT']}/day)\n"
+            f"🎰 <b>/jackpot</b> · 3/3 = $50k · 2/3 = $20k ({CONFIG['JACKPOT_DAILY_LIMIT']}/day)\n"
+            f"🧠 <b>/quiz [easy|medium|hard] [bet]</b> · 2x / 3x / 4x ({CONFIG['QUIZ_DAILY_LIMIT']}/day)\n"
+            f"💣 <b>/bid [bet] [easy|medium|hard]</b> · 3×3 Mines ($1k–$100k)\n"
+            f"{MID_DIV}\n<i>Page 2/4 · Atomic balance protection</i>"
         )
     elif page == 3:
-        ex_tax, _ = get_transfer_fee(10000)
-        text = (
-            f"● ⚔️ <b>{sb('GUIDE — PVP & GUILDS')}</b>\n{TOP_DIV}\n<i>doston se duel, transfer aur guilds</i>\n\n"
-            f"⚔️ <b>/attack @user</b> · <i>{CONFIG['ATTACK_DAILY_LIMIT']}/day · Min: ${fmt(CONFIG['ATTACK_MIN_BAL'])}</i>\n"
-            "<blockquote>Reply ya <code>/attack @user</code> (accept hone par hi limit count).\n"
-            "Reject = <b>-5%</b> balance (Vault). 5 rounds dice (tie → Overtime);\n"
-            "winner steals <b>25%</b> of loser's total balance!</blockquote>\n\n"
-            f"🛡️ <b>/guild</b> · <i>DM Management · Max {CONFIG['GUILD_MAX_MEMBERS']} Members</i>\n"
-            f"<blockquote><code>/guild create Name</code> (<code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>) · <code>/guild invite @user</code>\n"
-            "Leaderboard ranking = sab members ka combined $!</blockquote>\n\n"
-            f"💸 <b>/transfer @user 10000</b> · <i>Unlimited · Min: ${fmt(CONFIG['TRANSFER_MIN_AMOUNT'])}</i>\n"
-            f"<blockquote>Reply karke <code>/transfer 10000</code> bhi bhej sakte hain (<b>{tax_pct} tax</b> → Vault).\n"
-            f"Example: <code>$10,000</code> → Tax <code>${fmt(ex_tax)}</code> · Receiver <code>${fmt(10000 - ex_tax)}</code>!</blockquote>\n\n"
-            "🏛️ <b>/auction</b> &amp; 🛒 <b>/trade</b>\n<blockquote><i>Coming Soon — naye updates me open honge.</i></blockquote>\n"
-            f"{MID_DIV}\n<i>{sc('aniverse arena · page 3/4')}</i>"
+        body = (
+            f"● ⚔️ <b>{sb('GUIDE — PVP & GUILDS')}</b>\n{TOP_DIV}\n"
+            f"⚔️ <b>/attack @user</b> · 5 rounds dice, tie → Overtime\n"
+            "<blockquote>Winner steals <b>25%</b> · Reject = <b>-5%</b> (→ Vault)</blockquote>\n"
+            f"💸 <b>/transfer @user [amount]</b> · {get_transfer_tax_pct_text()} tax → Vault\n"
+            f"🛡️ <b>/guild create Name</b> · ${fmt(CONFIG['GUILD_CREATE_COST'])} · max {CONFIG['GUILD_MAX_MEMBERS']} members\n"
+            f"{MID_DIV}\n<i>Page 3/4 · Acid transactions</i>"
         )
     else:
-        text = (
-            f"● ⚡ <b>{sb('GUIDE — LEVEL & RULES')}</b>\n{TOP_DIV}\n<i>doubling XP, titles aur reset timings</i>\n\n"
-            f"📈 <b>{sc('doubling xp system')}</b>\n"
-            "<blockquote>Lv. 1 → <b>100 XP</b> · Lv. 2 → <b>200 XP</b> · Lv. 3 → <b>400 XP</b>\n"
-            "Lv. 4 → <b>800 XP</b> · Lv. 5 → <b>1,600 XP</b> <i>(har level 2x)</i></blockquote>\n\n"
-            f"⭐ <b>{sc('xp kaise milta hai')}</b>\n"
-            "<blockquote>• Group message › <b>+10 XP</b> <i>(5 sec cooldown)</i>\n"
-            "• Daily /checkin › <b>+50 XP</b>\n"
-            "• Game play / loss › <b>+20 XP</b> · Game win › <b>+40 XP</b>\n"
-            "• Auction win › <b>+100 XP</b></blockquote>\n\n"
-            f"👑 <b>{sc('profile title')}</b>\n"
-            "<blockquote>Default <b>None</b> — /store se title buy karte hi auto-update.</blockquote>\n\n"
-            f"⏳ <b>{sc('auto-reset timings')}</b>\n"
-            "<blockquote>• Daily limits, /checkin &amp; today msgs › <b>12:00 AM IST</b>\n"
-            "• Weekly msgs › <b>Monday 12:00 AM IST</b>\n"
-            "• Starting balance › <b>$0</b> <i>(live MongoDB data)</i></blockquote>\n"
-            f"{MID_DIV}\n<i>{sc('aniverse arena · page 4/4')}</i>"
+        body = (
+            f"● ⚡ <b>{sb('GUIDE — XP & RULES')}</b>\n{TOP_DIV}\n"
+            "<blockquote>Lv.1 → 100 XP · Lv.2 → 200 XP · Lv.3 → 400 XP (2x)\n"
+            "Group msg: +10 XP (5s cd) · Check-in: +50 XP\n"
+            "Game play: +20 XP · Game win: +40 XP</blockquote>\n"
+            "⏳ Daily limits reset <b>12:00 AM IST</b> · Weekly: <b>Mon IST</b>\n"
+            f"{MID_DIV}\n<i>Page 4/4 · CHECK (balance &gt;= 0) enforced</i>"
         )
-    return text, markup
+    return body, markup
 
 
-def build_coming_soon_view(title: str, description: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Render standardized Coming Soon card for Auction / Betcard / Trade."""
-    text = (
-        f"『 {title} 』\n{TOP_DIV}\n"
-        f"⏳ <b>{sb('COMING SOON')}</b>\n"
-        f"<blockquote><i>{esc(description)}</i></blockquote>\n{MID_DIV}\n"
-        f"<i>{sc('aniverse arena')} · {get_timestamp_ist()}</i>"
-    )
-    markup = kb([[btn(f"✦ 🛍️ {sc('store')} ✦", "act_store"), btn(f"✦ 👤 {sc('profile')} ✦", "act_rank")]])
-    return text, markup
-
-
-def build_store_main_view(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """Render Store home view with category buttons."""
+def build_store_main_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         f"『 🛍️ <b>{sb('ANIVERSE STORE')}</b> 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>\n"
-        f"▸ <b>{sc('equipped')}</b> › <b>{esc(get_display_title(user))}</b>\n"
-        f"▸ <b>{sc('titles')}</b> › <code>{len(user.get('ownedTitles', []))}/{len(STORE_TITLES)}</code> · "
-        f"<b>{sc('items')}</b> › <code>{len(user.get('inventory', []))}</code>\n"
-        f"{MID_DIV}\n<i>Category chunein aur items inspect ya buy karein:</i>"
+        f"▸ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code>\n"
+        f"▸ <b>{sc('equipped')}</b> › <b>{esc(get_display_title(u['equipped_title']))}</b>\n"
+        f"▸ <b>{sc('titles')}</b> › <code>{len(u.get('owned_titles', []))}/{len(STORE_TITLES)}</code> · "
+        f"<b>{sc('items')}</b> › <code>{len(u.get('inventory', []))}</code>\n{MID_DIV}\n"
+        "<i>Category chunein:</i>"
     )
-    markup = kb([
+    return text, kb([
         [btn(f"✦ 👑 {sc('titles')} (10) ✦", "st_cat_titles"), btn(f"✦ ⚡ {sc('artifacts')} ✦", "st_cat_artifacts")],
         [btn(f"✦ 🌀 {sc('auras')} ✦", "st_cat_auras"), btn(f"✦ 🎟️ {sc('passes')} ✦", "st_cat_passes")],
         [btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"↻ {sc('refresh')}", "st_home")],
     ])
-    return text, markup
 
 
-def build_store_category_view(cat_key: str, user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """Render items inside a selected Store category."""
+def build_store_cat_view(cat_key: str, u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     cat = STORE_CATEGORIES.get(cat_key, STORE_CATEGORIES["titles"])
     items = STORE_TITLES if cat_key == "titles" else STORE_ITEMS.get(cat_key, ())
-    owned = set(user.get("ownedTitles", []) if cat_key == "titles" else user.get("inventory", []))
-    text = (
-        f"『 {cat['icon']} <b>{sb(cat['title'])}</b> 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>\n"
-        f"▸ <b>{sc('equipped')}</b> › <b>{esc(get_display_title(user))}</b>\n"
-        f"<i>{esc(cat['subtitle'])}</i>\n{MID_DIV}\n"
-        "<i>Item par tap karke details, equip ya buy dekhein:</i>"
-    )
-    rows: list[list[InlineKeyboardButton]] = []
+    owned = set(u.get("owned_titles", []) if cat_key == "titles" else u.get("inventory", []))
+    rows = []
     for it in items:
-        if cat_key == "titles" and user.get("equippedTitle") == it["id"]:
-            tag = "EQUIPPED"
-        elif it["id"] in owned:
-            tag = "OWNED"
-        else:
-            tag = f"${fmt(it['price'])}"
+        tag = "EQUIPPED" if (cat_key == "titles" and u["equipped_title"] == it["id"]) else ("OWNED" if it["id"] in owned else f"${fmt(it['price'])}")
         rows.append([btn(f"✦ {it['emoji']} {it['name']} — {tag} ✦", f"st_itm_{cat_key}_{it['id']}")])
-    rows.append([btn(f"‹ {sc('back to store')}", "st_home"), btn(f"↻ {sc('refresh')}", f"st_cat_{cat_key}")])
-    return text, kb(rows)
+    rows.append([btn(f"‹ {sc('store')}", "st_home"), btn(f"↻ {sc('refresh')}", f"st_cat_{cat_key}")])
+    return f"『 {cat['icon']} <b>{sb(cat['title'])}</b> 』\n{TOP_DIV}\n▸ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code>\n<i>{esc(cat['subtitle'])}</i>", kb(rows)
 
 
-def build_store_item_view(cat_key: str, item_id: str, user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """Render item detail card with Buy / Equip action."""
+def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     cat = STORE_CATEGORIES.get(cat_key, STORE_CATEGORIES["titles"])
     item = find_store_item(cat_key, item_id)
     if not item:
-        return build_store_main_view(user)
+        return build_store_main_view(u)
     is_title = cat_key == "titles"
-    owned = item["id"] in (user.get("ownedTitles", []) if is_title else user.get("inventory", []))
-    equipped = is_title and user.get("equippedTitle") == item["id"]
+    owned = item["id"] in (u.get("owned_titles", []) if is_title else u.get("inventory", []))
+    equipped = is_title and u["equipped_title"] == item["id"]
     status = "✅ Equipped" if equipped else ("🎒 Owned" if owned else "🔒 Locked")
-
     text = (
         f"『 {item['emoji']} <b>{sb(item['name'].upper())}</b> 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('category')}</b> › {cat['icon']} {esc(cat['title'])}\n"
-        f"▸ <b>{sc('tier')}</b> › <code>{esc(item['tier'])}</code>\n"
-        f"▸ <b>{sc('price')}</b> › <code>${fmt(item['price'])}</code>\n"
-        f"▸ <b>{sc('status')}</b> › <b>{status}</b>\n{MID_DIV}\n"
-        f"<blockquote><i>{esc(item['desc'])}</i></blockquote>\n"
-        f"▸ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>"
+        f"▸ <b>{sc('tier')}</b> › <code>{esc(item['tier'])}</code> · <b>{sc('price')}</b> › <code>${fmt(item['price'])}</code>\n"
+        f"▸ <b>{sc('status')}</b> › <b>{status}</b>\n{MID_DIV}\n<blockquote><i>{esc(item['desc'])}</i></blockquote>\n"
+        f"▸ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code>"
     )
     rows: list[list[InlineKeyboardButton]] = []
     if is_title and owned and not equipped:
         rows.append([btn(f"✦ ⚡ {sc('equip title')} ✦", f"st_eq_{item['id']}")])
     elif not owned:
         rows.append([btn(f"✦ 💳 {sc('buy')} · ${fmt(item['price'])} ✦", f"st_buy_{cat_key}_{item['id']}")])
-    rows.append([btn(f"‹ {sc('back to')} {sc(cat['title'])}", f"st_cat_{cat_key}")])
+    rows.append([btn(f"‹ {sc(cat['title'])}", f"st_cat_{cat_key}")])
     return text, kb(rows)
 
 
-async def build_guild_panel_view(guild: dict[str, Any], actor_id: int | str) -> tuple[str, InlineKeyboardMarkup]:
-    """Render live Guild dashboard with roster, XP level, and controls."""
-    members = await DB.get_guild_members(guild["_id"])
-    total_money = sum(int(m.get("balance") or 0) for m in members)
-    total_xp = sum(int(m.get("xp") or 0) for m in members)
-    lv = get_level_info(total_xp)
-    g_title = get_guild_title_obj(guild)
-    is_leader = str(guild["leaderId"]) == str(actor_id)
-    gid = str(guild["_id"])
-
+def build_guild_panel_view(g: dict[str, Any], actor_id: str) -> tuple[str, InlineKeyboardMarkup]:
+    members = g["members"]
+    total_bal = sum(int(m["balance"]) for m in members)
+    lv = get_level_info(sum(int(m["xp"]) for m in members))
+    gt = find_guild_title(g["guild_title_id"])
+    role_map = {"leader": "👑 Leader", "vice": "⚡ Vice-Leader", "member": "🛡️ Member"}
+    actor_role = next((m["role"] for m in members if m["telegram_id"] == actor_id), "member")
     roster = [
-        f"{i + 1}. {get_guild_role_label(guild, m['telegramId'])} <b>{esc(trim_name(m.get('name'), 14))}</b> "
-        f"{'<code>@' + esc(m['username']) + '</code>' if m.get('username') else '<code>#' + m['telegramId'] + '</code>'} · "
-        f"<code>${fmt(m.get('balance', 0))}</code>"
+        f"{i + 1}. {role_map[m['role']]} <b>{esc(trim_name(m['name'], 14))}</b> · <code>${fmt(m['balance'])}</code>"
         for i, m in enumerate(members)
     ] or ["<i>No members</i>"]
-
+    gid = g["id"]
     text = (
-        f"『 {guild.get('emoji') or '🛡️'} <b>{sb(guild['name'].upper())}</b> 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('guild title')}</b> › {g_title['emoji']} <b>{esc(g_title['name'])}</b>\n"
-        f"▸ <b>{sc('level')}</b> › Lv. {lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
+        f"『 {g['emoji']} <b>{sb(g['name'].upper())}</b> 』\n{TOP_DIV}\n"
+        f"▸ <b>{sc('title')}</b> › {gt['emoji']} <b>{gt['name']}</b> · Lv.{lv['level']}\n"
         f"{build_progress_bar(lv['currentXp'], lv['neededXp'])}\n"
-        f"▸ <b>{sc('your role')}</b> › <b>{get_guild_role_label(guild, str(actor_id))}</b>\n"
-        f"▸ <b>{sc('members')}</b> › <code>{len(members)}/{CONFIG['GUILD_MAX_MEMBERS']}</code>\n"
-        f"▸ <b>{sc('combined $')}</b> › <b>${fmt(total_money)}</b>\n{MID_DIV}\n"
-        f"<b>{sc('member roster')}</b>\n<blockquote>" + "\n".join(roster) + f"</blockquote>\n{MID_DIV}\n"
-        "<i>Invite:</i> <code>/guild invite @user</code> <i>(ya reply/ID)</i>"
+        f"▸ <b>{sc('role')}</b> › {role_map[actor_role]} · <b>{sc('members')}</b> › <code>{len(members)}/{CONFIG['GUILD_MAX_MEMBERS']}</code>\n"
+        f"▸ <b>{sc('combined $')}</b> › <b>${fmt(total_bal)}</b>\n{MID_DIV}\n"
+        "<blockquote>" + "\n".join(roster) + f"</blockquote>\n{MID_DIV}\n<i>Invite:</i> <code>/guild invite @user</code>"
     )
     rows = [[btn(f"✦ 🏅 {sc('guild titles')} ✦", f"gld_titles_{gid}")]]
-    if is_leader:
+    if actor_role == "leader":
         rows.append([btn(f"✦ ⚙️ {sc('manage roles')} ✦", f"gld_roles_{gid}_0")])
         rows.append([btn(f"🗑️ {sc('disband guild')}", f"gld_disband_{gid}")])
     else:
@@ -1488,2179 +1974,1505 @@ async def build_guild_panel_view(guild: dict[str, Any], actor_id: int | str) -> 
     return text, kb(rows)
 
 
-def build_guild_titles_view(guild: dict[str, Any], total_money: int, actor_id: int | str) -> tuple[str, InlineKeyboardMarkup]:
-    """Render Guild Title purchase & equip menu."""
-    is_leader = str(guild["leaderId"]) == str(actor_id)
-    current_id = guild.get("guildTitleId") or "GT1"
-    owned = get_guild_owned_titles(guild)
-    gid = str(guild["_id"])
-    lines = [
-        f"{t['emoji']} <b>{esc(t['name'])}</b> · Price <code>${fmt(t['price'])}</code> · "
-        f"<b>{'✅ EQUIPPED' if current_id == t['id'] else ('🎒 OWNED' if t['id'] in owned else '🔒 LOCKED')}</b>"
-        for t in GUILD_TITLES
-    ]
-    text = (
-        f"『 🏅 <b>{sb('GUILD TITLES')}</b> 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('guild')}</b> › {esc(guild['name'])}\n"
-        f"▸ <b>{sc('combined $')}</b> › <b>${fmt(total_money)}</b>\n{MID_DIV}\n"
-        "<blockquote>" + "\n".join(lines) + f"</blockquote>\n{MID_DIV}\n"
-        f"<i>{'Leader chaaron titles me se buy ya equip kar sakta hai:' if is_leader else 'Sirf Leader guild title buy/equip kar sakta hai.'}</i>"
-    )
+def build_guild_titles_view(g: dict[str, Any], actor_id: str) -> tuple[str, InlineKeyboardMarkup]:
+    is_leader = g["leader_id"] == actor_id
+    owned = set(g["owned_titles"])
+    cur = g["guild_title_id"]
+    lines = [f"{t['emoji']} <b>{t['name']}</b> · <code>${fmt(t['price'])}</code> · <b>{'✅ EQUIPPED' if cur == t['id'] else ('🎒 OWNED' if t['id'] in owned else '🔒 LOCKED')}</b>" for t in GUILD_TITLES]
     rows: list[list[InlineKeyboardButton]] = []
     if is_leader:
         for i in range(0, len(GUILD_TITLES), 2):
-            pair: list[InlineKeyboardButton] = []
+            pair = []
             for t in GUILD_TITLES[i : i + 2]:
-                if current_id == t["id"]:
-                    pair.append(btn(f"• {t['emoji']} {t['name']}", f"gld_settitle_{gid}_{t['id']}"))
+                if cur == t["id"]:
+                    pair.append(btn(f"• {t['emoji']} {t['name']}", f"gld_settitle_{g['id']}_{t['id']}"))
                 elif t["id"] in owned:
-                    pair.append(btn(f"Equip {t['emoji']} {t['name']}", f"gld_settitle_{gid}_{t['id']}"))
+                    pair.append(btn(f"Equip {t['emoji']} {t['name']}", f"gld_settitle_{g['id']}_{t['id']}"))
                 else:
-                    pair.append(btn(f"Buy {t['emoji']} {t['name']} (${fmt(t['price'])})", f"gld_buytitle_{gid}_{t['id']}"))
+                    pair.append(btn(f"Buy {t['emoji']} {t['name']} (${fmt(t['price'])})", f"gld_buytitle_{g['id']}_{t['id']}"))
             rows.append(pair)
-    rows.append([btn(f"‹ {sc('back to guild')}", f"gld_panel_{gid}")])
-    return text, kb(rows)
+    rows.append([btn(f"‹ {sc('back')}", f"gld_panel_{g['id']}")])
+    return f"『 🏅 <b>{sb('GUILD TITLES')}</b> 』\n{TOP_DIV}\n<blockquote>" + "\n".join(lines) + "</blockquote>", kb(rows)
 
 
-async def build_guild_roles_view(guild: dict[str, Any], page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
-    """Render paginated Guild role management panel."""
-    members = await DB.get_guild_members(guild["_id"])
+def build_guild_roles_view(g: dict[str, Any], page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    members = g["members"]
     per_page = 4
     total_pages = max(1, (len(members) + per_page - 1) // per_page)
     p = max(0, min(page, total_pages - 1))
-    gid = str(guild["_id"])
-    text = (
-        f"『 ⚙️ <b>{sb('MANAGE ROLES')}</b> 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('guild')}</b> › {esc(guild['name'])} (<code>{len(members)}/{CONFIG['GUILD_MAX_MEMBERS']}</code>)\n"
-        "<i>10 members me kisi ko bhi Leader, Vice-Leader ya Kick karein:</i>\n"
-        f"{MID_DIV}\n<i>Page {p + 1}/{total_pages}</i>"
-    )
     rows: list[list[InlineKeyboardButton]] = []
     for m in members[p * per_page : (p + 1) * per_page]:
-        mid = str(m["telegramId"])
-        short = trim_name(m.get("name"), 10)
-        if mid == str(guild["leaderId"]):
+        short = trim_name(m["name"], 10)
+        if m["role"] == "leader":
             rows.append([btn(f"👑 {short} (Leader)", "gld_noop")])
         else:
-            is_vice = mid in (guild.get("viceLeaderIds") or [])
             rows.append([
-                btn(f"⬇️ Demote {short}" if is_vice else f"⚡ Vice {short}", f"gld_vice_{gid}_{mid}_{p}"),
-                btn(f"👑 Leader {short}", f"gld_lead_{gid}_{mid}"),
-                btn("✕ Kick", f"gld_kick_{gid}_{mid}_{p}"),
+                btn(f"⬇️ Demote {short}" if m["role"] == "vice" else f"⚡ Vice {short}", f"gld_vice_{g['id']}_{m['telegram_id']}_{p}"),
+                btn(f"👑 Leader {short}", f"gld_lead_{g['id']}_{m['telegram_id']}"),
+                btn("✕ Kick", f"gld_kick_{g['id']}_{m['telegram_id']}_{p}"),
             ])
     if total_pages > 1:
+        rows.append([btn("‹ Prev", f"gld_roles_{g['id']}_{(p - 1) % total_pages}"), btn("Next ›", f"gld_roles_{g['id']}_{(p + 1) % total_pages}")])
+    rows.append([btn(f"‹ {sc('back')}", f"gld_panel_{g['id']}")])
+    return f"『 ⚙️ <b>{sb('MANAGE ROLES')}</b> 』\n{TOP_DIV}\n<i>{esc(g['name'])} · Page {p + 1}/{total_pages}</i>", kb(rows)
+
+
+def build_mine_board(game: dict[str, Any], reveal: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
+    text = (
+        f"『 💣 <b>{sb('MINES · ' + game['modeLabel'])}</b> 』 {game['modeIcon']}\n{TOP_DIV}\n"
+        f"<b>{esc(trim_name(game['name'], 14))}</b> · <code>{len(game['bombs'])}</code> bombs · "
+        f"<code>{len(game['opened'])}/{game['safeTotal']}</code> gems\n"
+        f"<blockquote>▸ <b>{sc('stake')}</b> › <code>${fmt(game['bet'])}</code> · <b>{sc('mult')}</b> › <b>{mult:.1f}×</b>\n"
+        f"▸ <b>{sc('cashout')}</b> › <b>${fmt(payout)}</b></blockquote>"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    for r in range(3):
         rows.append([
-            btn("‹ Prev", f"gld_roles_{gid}_{(p - 1) % total_pages}"),
-            btn("Next ›", f"gld_roles_{gid}_{(p + 1) % total_pages}"),
+            btn("💎" if (r * 3 + c) in game["opened"] else ("💥" if reveal and (r * 3 + c) in game["bombs"] else "⬜"), f"bid_c_{game['id']}_{r * 3 + c}")
+            for c in range(3)
         ])
-    rows.append([btn(f"‹ {sc('back to guild')}", f"gld_panel_{gid}")])
+    if not reveal:
+        rows.append([btn(f"✦ 💸 {sc('cashout')} · ${fmt(payout)} ✦", f"bid_out_{game['id']}")])
     return text, kb(rows)
 
 
-def build_quiz_syntax_text(user: dict[str, Any], error_msg: str = "") -> str:
-    """Render /quiz usage help card."""
-    left = max(0, CONFIG["QUIZ_DAILY_LIMIT"] - int((user.get("daily") or {}).get("quizUsed", 0)))
-    qm = CONFIG["QUIZ_MULTIPLIERS"]
-    err = f"⚠️ <i>{esc(error_msg)}</i>\n" if error_msg else ""
-    return (
-        f"● 🧠 <b>{sb('QUIZ BET')}</b>\n{TOP_DIV}\n{err}"
-        f"➤ <b>{sc('syntax')}</b> › <code>/quiz [mode] [amount]</code>\n"
-        f"➤ <b>{sc('example')}</b> › <code>/quiz easy 1000</code>\n{MID_DIV}\n"
-        f"🟢 <b>{sc('easy')}</b> › <b>{qm['easy']}x</b>  ·  🟡 <b>{sc('med')}</b> › <b>{qm['medium']}x</b>  ·  🔴 <b>{sc('hard')}</b> › <b>{qm['hard']}x</b>\n"
-        f"{MID_DIV}\n"
-        f"➤ <b>{sc('min bet')}</b> › <code>${fmt(CONFIG['QUIZ_MIN_BET'])}</code> · <b>{sc('limit')}</b> › <code>{CONFIG['QUIZ_DAILY_LIMIT']}/day</code>\n"
-        f"➤ <b>{sc('left today')}</b> › <code>{left}/{CONFIG['QUIZ_DAILY_LIMIT']}</code> · <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>"
-    )
-
-
-def build_bid_usage_text(user: dict[str, Any], error_msg: str = "") -> str:
-    """Render /bid Mines Arena usage help card."""
-    bm = CONFIG["BID_MODES"]
-    err = f"⚠️ <i>{esc(error_msg)}</i>\n" if error_msg else ""
-    return (
-        f"『 💣 <b>{sb('MINES ARENA')}</b> 』\n{TOP_DIV}\n{err}"
-        f"▸ <b>{sc('syntax')}</b> › <code>/bid [amount] [mode]</code>\n"
-        f"▸ <b>{sc('example')}</b> › <code>/bid 1000 hard</code>\n{MID_DIV}\n"
-        f"🟢 <b>{sc('easy')}</b> › <code>1 Bomb</code> · <code>+{bm['easy']['step_mult']:.1f}× / gem</code>\n"
-        f"🟡 <b>{sc('medium')}</b> › <code>2 Bombs</code> · <code>+{bm['medium']['step_mult']:.1f}× / gem</code>\n"
-        f"🔴 <b>{sc('hard')}</b> › <code>3 Bombs</code> · <code>+{bm['hard']['step_mult']:.1f}× / gem</code>\n"
-        f"{MID_DIV}\n"
-        f"▸ <b>{sc('min')}</b> › <code>${fmt(CONFIG['BID_MIN_BET'])}</code> · <b>{sc('max')}</b> › <code>${fmt(CONFIG['BID_MAX_BET'])}</code>\n"
-        f"▸ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>"
-    )
-
-
-def build_mine_board_text(game: dict[str, Any]) -> str:
-    """Render live 3x3 Mines Arena status header."""
-    mult = calc_bid_multiplier(game)
-    payout = calc_bid_payout(game)
-    return (
-        f"『 💣 <b>{sb('MINES · ' + game['modeLabel'])}</b> 』 {game['modeIcon']}\n{TOP_DIV}\n"
-        f"<b>{esc(trim_name(game['name'], 14))}</b> · <i><code>{len(game['bombs'])}</code> bombs · <code>{game['safeTotal']}</code> safe cells</i>\n"
-        f"<blockquote>▸ <b>{sc('stake')}</b> › <code>${fmt(game['bet'])}</code> · <b>{sc('step')}</b> › <code>+{game['step_mult']:.1f}×/gem</code>\n"
-        f"▸ <b>{sc('cleared')}</b> › <code>{len(game['opened'])}/{game['safeTotal']}</code> · <b>{sc('mult')}</b> › <b>{mult:.1f}×</b>\n"
-        f"▸ <b>{sc('cashout')}</b> › <b>${fmt(payout)}</b></blockquote>\n{MID_DIV}\n"
-        "<i>Safe tile kholein — kabhi bhi cashout lock karein.</i>"
-    )
-
-
-def build_mine_keyboard(game: dict[str, Any], reveal_all: bool = False) -> InlineKeyboardMarkup:
-    """Build 3x3 interactive Mines grid + cashout button."""
-    rows: list[list[InlineKeyboardButton]] = []
-    for r in range(3):
-        row: list[InlineKeyboardButton] = []
-        for c in range(3):
-            idx = r * 3 + c
-            if idx in game["opened"]:
-                label = "💎"
-            elif reveal_all and idx in game["bombs"]:
-                label = "💥"
-            else:
-                label = "⬜"
-            row.append(btn(label, f"bid_c_{game['id']}_{idx}"))
-        rows.append(row)
-    if not reveal_all:
-        rows.append([btn(f"✦ 💸 {sc('cashout')} · ${fmt(calc_bid_payout(game))} ✦", f"bid_out_{game['id']}")])
-    return kb(rows)
-
-
-def build_attack_usage_text(user: dict[str, Any], error_msg: str = "") -> str:
-    """Render /attack duel usage card."""
-    today = get_today_ist()
-    daily = user.get("daily") or {}
-    used = int(daily.get("attackUsed", 0)) if daily.get("date") == today else 0
-    left = max(0, CONFIG["ATTACK_DAILY_LIMIT"] - used)
-    err = f"⚠️ <i>{esc(error_msg)}</i>\n" if error_msg else ""
-    return (
-        f"『 ⚔️ <b>{sb('ARENA DUEL')}</b> 』\n{TOP_DIV}\n{err}"
-        f"▸ <b>{sc('syntax')}</b> › <code>/attack @user</code> <i>(ya reply)</i>\n"
-        f"▸ <b>{sc('with bet')}</b> › <code>/attack @user {CONFIG['ATTACK_MIN_BAL']}</code>\n{MID_DIV}\n"
-        f"▸ <b>{sc('min bal')}</b> › <code>${fmt(CONFIG['ATTACK_MIN_BAL'])}</code> · <b>{sc('limit')}</b> › <code>{CONFIG['ATTACK_DAILY_LIMIT']}/day</code>\n"
-        "▸ <b>victory</b> › <b>+25%</b> of rival's balance\n"
-        "▸ <b>reject</b> › <b>-5%</b> if declined <i>(→ Vault)</i>\n"
-        f"{MID_DIV}\n"
-        f"▸ <b>{sc('left today')}</b> › <code>{left}/{CONFIG['ATTACK_DAILY_LIMIT']}</code> · <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>"
-    )
-
-
-def build_attack_challenge_card(duel: dict[str, Any], left_today: int) -> str:
-    """Render pending PvP duel summons card."""
-    p1_h = f"<code>@{esc(duel['p1Username'])}</code> · " if duel.get("p1Username") else ""
-    p2_h = f"<code>@{esc(duel['p2Username'])}</code> · " if duel.get("p2Username") else ""
-    return (
-        f"『 ⚔️ <b>{sb('DUEL SUMMONS')}</b> 』\n{TOP_DIV}\n"
-        f"<blockquote>⚡ <b>{esc(trim_name(duel['p1Name'], 14))}</b> · <i>Lv.{duel['p1Level']} {esc(duel['p1Title'])}</i>\n"
-        f"   ↳ {p1_h}Stake <code>${fmt(duel['p1Preview'])}</code>\n\n"
-        "⬦ ───── ⚔ ───── ⬦\n\n"
-        f"🔥 <b>{esc(trim_name(duel['p2Name'], 14))}</b> · <i>Lv.{duel['p2Level']} {esc(duel['p2Title'])}</i>\n"
-        f"   ↳ {p2_h}Stake <code>${fmt(duel['p2Preview'])}</code></blockquote>\n{MID_DIV}\n"
-        f"▸ <b>{sc('format')}</b> › 5-Round Dice <i>(Tie → Overtime)</i>\n"
-        f"▸ <b>{sc('victory')}</b> › <b>+25%</b> of rival's balance\n"
-        f"▸ <b>{sc('reject')}</b> › <b>-5%</b> if declined <i>(→ Vault · 0 limit)</i>\n"
-        f"▸ <b>{sc('expires')}</b> › <code>5m</code> · <i>{sc('left')}: {left_today}/{CONFIG['ATTACK_DAILY_LIMIT']}</i>\n"
-        f"{MID_DIV}\n<i>{esc(trim_name(duel['p2Name'], 14))} — ACCEPT ya REJECT chunein:</i>"
-    )
-
-
 def build_attack_board(duel: dict[str, Any]) -> str:
-    """Render live 5-round dice duel scoreboard."""
     is_ot = duel["round"] > 5
-    p1_s = esc(trim_name(duel["p1Name"], 11))
-    p2_s = esc(trim_name(duel["p2Name"], 11))
-    total_pot = duel.get("p1Stake", 0) + duel.get("p2Stake", 0)
-    title = f"『 ⚡ <b>{sb('OVERTIME · ROUND ' + str(duel['round']))}</b> 』" if is_ot else f"『 ⚔️ <b>{sb('ARENA · ROUND ' + str(duel['round']) + '/5')}</b> 』"
-    done = min(5, len(duel["history"]))
-    pips = f"⚡ <i>{sc('tie — continuing until winner')}</i>" if is_ot else ("■ " * done + "□ " * (5 - done)).strip()
-    lines = list(duel["history"])
+    p1_s, p2_s = esc(trim_name(duel["p1Name"], 11)), esc(trim_name(duel["p2Name"], 11))
+    title = f"『 ⚡ <b>{sb('OVERTIME R' + str(duel['round']))}</b> 』" if is_ot else f"『 ⚔️ <b>{sb('ROUND ' + str(duel['round']) + '/5')}</b> 』"
+    hist = list(duel["history"])
     if duel["turn"] == 2 and duel["p1Roll"] is not None:
-        lines.append(f"<code>R{duel['round']}</code> · <b>{duel['p1Roll']}</b> ▸ … · <i>{p2_s} rolling</i>")
-    log_block = f"<blockquote>{chr(10).join(lines[-8:])}</blockquote>\n" if lines else f"<blockquote><i>{sc('waiting for first dice roll…')}</i></blockquote>\n"
+        hist.append(f"<code>R{duel['round']}</code> · <b>{duel['p1Roll']}</b> ▸ …")
+    log_txt = "\n".join(hist[-8:]) if hist else "<i>Waiting for first dice roll…</i>"
     turn_name = p1_s if duel["turn"] == 1 else p2_s
     return (
-        f"{title}\n{TOP_DIV}\n"
-        f"<b>{p1_s}</b>  <code>[ {duel['p1Score']} ]</code>  ━━  <code>[ {duel['p2Score']} ]</code>  <b>{p2_s}</b>\n"
-        f"▸ <b>{sc('rounds')}</b> › {pips}\n{log_block}{MID_DIV}\n"
-        f"▸ <b>{sc('pot')}</b> › <code>${fmt(total_pot)}</code> <i>(25% each)</i>\n"
-        f"▸ <b>{sc('turn')}</b> › <b>{turn_name}</b> — button dabakar dice roll karein!"
-    )
-
-
-def build_transfer_usage_text(user: dict[str, Any], error_msg: str = "") -> str:
-    """Render /transfer usage help card."""
-    err = f"⚠️ <i>{esc(error_msg)}</i>\n" if error_msg else ""
-    return (
-        f"『 💸 <b>{sb('TRANSFER')}</b> 』\n{TOP_DIV}\n{err}"
-        f"▸ <b>{sc('syntax')}</b> › <code>/transfer @user [amount]</code>\n"
-        f"▸ <b>{sc('reply')}</b> › <code>/transfer [amount]</code>\n"
-        f"▸ <b>{sc('example')}</b> › <code>/transfer @lucius 10000</code>\n{MID_DIV}\n"
-        f"▸ <b>{sc('min')}</b> › <code>${fmt(CONFIG['TRANSFER_MIN_AMOUNT'])}</code> · <b>{sc('max')}</b> › <i>Unlimited</i>\n"
-        f"▸ <b>{sc('tax')}</b> › <b>{get_transfer_tax_pct_text()}</b> <i>(→ Vault)</i> · <b>{sc('limit')}</b> › <i>None</i>\n"
-        f"▸ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>"
-    )
-
-
-def build_transfer_confirm_card(txn: dict[str, Any]) -> str:
-    """Render pending transfer confirmation ticket."""
-    tax, fee_label = get_transfer_fee(txn["amount"])
-    s_h = f"<code>@{esc(txn['senderUsername'])}</code> · " if txn.get("senderUsername") else ""
-    r_h = f"<code>@{esc(txn['receiverUsername'])}</code> · " if txn.get("receiverUsername") else ""
-    return (
-        f"『 💸 <b>{sb('TRANSFER CONFIRM')}</b> 』\n{TOP_DIV}\n"
-        f"<blockquote>📤 <b>{esc(trim_name(txn['senderName'], 14))}</b> · <i>Lv.{txn['senderLevel']} {esc(txn['senderTitle'])}</i>\n"
-        f"   ↳ {s_h}Bal <code>${fmt(txn['senderBalPreview'])}</code>\n\n"
-        "⬦ ───── 💸 ───── ⬦\n\n"
-        f"📥 <b>{esc(trim_name(txn['receiverName'], 14))}</b> · <i>Lv.{txn['receiverLevel']} {esc(txn['receiverTitle'])}</i>\n"
-        f"   ↳ {r_h}Bal <code>${fmt(txn['receiverBalPreview'])}</code></blockquote>\n{MID_DIV}\n"
-        f"▸ <b>{sc('amount')}</b> › <code>${fmt(txn['amount'])}</code>\n"
-        f"▸ <b>{sc('tax')}</b> › {fee_label}\n"
-        f"▸ <b>{sc('receives')}</b> › <code>${fmt(txn['amount'] - tax)}</code>\n"
-        f"▸ <b>{sc('expires')}</b> › <code>2m</code> · <i>{sc('unlimited')}</i>\n"
-        f"{MID_DIV}\n<i>{esc(trim_name(txn['senderName'], 14))} — confirm karne ke liye niche click karein.</i>"
+        f"{title}\n{TOP_DIV}\n<b>{p1_s}</b> <code>[{duel['p1Score']}]</code> ━━ <code>[{duel['p2Score']}]</code> <b>{p2_s}</b>\n"
+        f"<blockquote>{log_txt}</blockquote>\n{MID_DIV}\n"
+        f"▸ <b>{sc('pot')}</b> › <code>${fmt(duel['p1Stake'] + duel['p2Stake'])}</code> · <b>{sc('turn')}</b> › <b>{turn_name}</b>"
     )
 
 
 # ============================================================================
-# 8. COMMAND HANDLERS (ALL 17 COMMANDS + GROUP XP LISTENER)
+# 8. COMMAND HANDLERS (21 COMMANDS + ALIASES + GROUP XP LISTENER)
 # ============================================================================
 
-async def send_rank_card(update: Update, context: ContextTypes.DEFAULT_TYPE, target_user: dict[str, Any]) -> None:
-    """Send /rank card with live Telegram profile photo (graceful text fallback)."""
-    text, markup = await build_rank_view(target_user)
+async def send_rank_card(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str) -> None:
+    text, markup = await build_rank_view(tid)
     msg = update.effective_message
     if msg is None:
         return
     reply_id = msg.message_id if update.callback_query is None else None
     try:
-        photos = await context.bot.get_user_profile_photos(int(target_user["telegramId"]), offset=0, limit=1)
+        photos = await context.bot.get_user_profile_photos(int(tid), offset=0, limit=1)
         if photos.total_count > 0 and photos.photos and photos.photos[0]:
-            best_file_id = photos.photos[0][-1].file_id
             sent = await with_retry(
                 lambda: context.bot.send_photo(
                     chat_id=msg.chat_id,
-                    photo=best_file_id,
+                    photo=photos.photos[0][-1].file_id,
                     caption=text,
                     parse_mode=ParseMode.HTML,
                     reply_markup=markup,
                     reply_to_message_id=reply_id,
                 )
             )
-            SESSIONS.auto_delete.track(context.application, sent)
+            rt().sessions.auto_delete.track(context.application, sent)
             return
     except Exception:
         pass
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
-async def handle_checkin_logic(tg_user: TgUser) -> tuple[bool, str, InlineKeyboardMarkup, str]:
-    """Claim daily IST check-in reward atomically."""
-    existing = await DB.get_user(tg_user)
-    today = get_today_ist()
-    next_in = get_time_until_midnight_ist()
-    ts = get_timestamp_ist()
-
-    updated = await DB.users.find_one_and_update(
-        {"telegramId": str(tg_user.id), "daily.date": today, "daily.checkedIn": False},
-        {"$set": {"daily.checkedIn": True}, "$inc": {"balance": CONFIG["CHECKIN_REWARD"], "xp": CONFIG["XP"]["CHECKIN"]}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if updated is None:
-        lv = get_level_info(existing.get("xp", 0))
-        text = (
-            f"● ⏳ <b>{sb('ALREADY CLAIMED')}</b>\n{TOP_DIV}\n"
-            f"<i>{esc(trim_name(existing['name'], 18))} — aaj ka bonus pehle hi mil chuka hai.</i>\n"
-            f"➤ <b>{sc('status')}</b> › ✅ Claimed Today\n"
-            f"➤ <b>{sc('balance')}</b> › <code>${fmt(existing['balance'])}</code>\n"
-            f"➤ <b>{sc('level')}</b> › Lv. {lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
-            f"{MID_DIV}\n⏳ <b>{sc('next claim')}</b> › <code>{next_in}</code> <i>(12:00 AM IST)</i>\n"
-            f"<i>{sc('aniverse arena')} · {ts}</i>"
-        )
-        return False, text, kb([[btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")]]), next_in
-
-    before_lv = get_level_info(updated["xp"] - CONFIG["XP"]["CHECKIN"])
-    lv = get_level_info(updated["xp"])
-    lvl_up = f"\n🎉 <b>{sc('level up')}</b> › Lv. {before_lv['level']} → <b>Lv. {lv['level']}</b>" if lv["level"] > before_lv["level"] else ""
-    text = (
-        f"● 🎁 <b>{sb('DAILY CHECK-IN')}</b>\n{TOP_DIV}\n"
-        f"<i>{esc(trim_name(updated['name'], 18))} — aaj ka daily bonus add ho gaya.</i>\n"
-        f"➤ <b>{sc('reward')}</b> › <code>+${fmt(CONFIG['CHECKIN_REWARD'])}</code>\n"
-        f"➤ <b>{sc('bonus xp')}</b> › <code>+{CONFIG['XP']['CHECKIN']} XP</code>\n"
-        f"➤ <b>{sc('balance')}</b> › <code>${fmt(updated['balance'])}</code>\n{MID_DIV}\n"
-        f"➤ <b>{sc('level')}</b> › Lv. {lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
-        f"{build_progress_bar(lv['currentXp'], lv['neededXp'])}{lvl_up}\n{MID_DIV}\n"
-        f"⏳ <b>{sc('next claim')}</b> › <code>{next_in}</code> <i>(12:00 AM IST)</i>\n"
-        f"<i>{sc('aniverse arena')} · {ts}</i>"
-    )
-    markup = kb([
-        [btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")],
-        [btn(f"✦ 🛍️ {sc('store')} ✦", "act_store"), btn(f"✦ 💣 {sc('play bid')} ✦", "act_open_bid")],
-    ])
-    return True, text, markup, next_in
-
-
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start dashboard and ?start=guild deep link."""
-    if not update.effective_user or is_anonymous_group_actor(update.effective_user):
-        await safe_reply(update, context, "⚠️ Group anonymous mode me commands nahi chalte — apni personal profile se /start karein.", auto_delete=True)
+    if not allow_cmd(update):
         return
-    if not SESSIONS.command_limiter.allow(str(update.effective_user.id)):
-        return
-    user = await DB.get_user(update.effective_user)
-    payload = (context.args[0] if context.args else "").lower()
-    if payload == "guild" and update.effective_chat and update.effective_chat.type == ChatType.PRIVATE:
-        guild = await DB.find_guild(user.get("guildId"))
-        if guild:
-            text, markup = await build_guild_panel_view(guild, user["telegramId"])
+    u = await rt().db.get_user(update.effective_user)
+    if context.args and context.args[0].lower() == "guild" and update.effective_chat.type == ChatType.PRIVATE:
+        g = await rt().db.get_guild(u["guild_id"])
+        if g:
+            text, markup = build_guild_panel_view(g, u["telegram_id"])
             await safe_reply(update, context, text, markup, auto_delete=True)
             return
-        await safe_reply(
-            update, context,
-            f"『 🛡️ <b>{sb('GUILD SYSTEM')}</b> 』\n{TOP_DIV}\n<i>Aap abhi kisi guild me nahi hain.</i>\n"
-            f"▸ <b>{sc('create cost')}</b> › <code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>\n"
-            f"▸ <b>{sc('max members')}</b> › <code>{CONFIG['GUILD_MAX_MEMBERS']}</code>\n"
-            f"▸ <b>{sc('ranking')}</b> › <i>Members ka combined $</i>\n{MID_DIV}\n"
-            "Create: <code>/guild create DragonClan</code>",
-            auto_delete=True,
-        )
+        await safe_reply(update, context, f"『 🛡️ <b>{sb('GUILD SYSTEM')}</b> 』\n{TOP_DIV}\n<i>Create:</i> <code>/guild create Name</code> (<code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>)", auto_delete=True)
         return
-    text, markup = await build_start_view(user, context.bot.username)
+    text, markup = await build_start_view(u, context.bot.username)
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
 async def cmd_rank(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /rank for self, reply target, @username, or Telegram ID."""
     if not update.effective_message or not update.effective_user:
         return
-    if not SESSIONS.command_limiter.allow(str(update.effective_user.id)):
+    if not rt().sessions.command_limiter.allow(str(update.effective_user.id)):
         return
     reply = update.effective_message.reply_to_message
     arg = (context.args[0] if context.args else "").strip()
     target: dict[str, Any] | None = None
-
-    if reply and reply.from_user and not reply.from_user.is_bot:
-        if str(reply.from_user.id) == ANON_GROUP_ID:
-            await safe_reply(update, context, "❌ Anonymous group ka rank card nahi banta.", auto_delete=True)
-            return
-        target = await DB.get_user(reply.from_user)
+    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID:
+        target = await rt().db.get_user(reply.from_user)
     elif arg.startswith("@"):
-        if arg.lstrip("@").lower() == "groupanonymousbot":
-            await safe_reply(update, context, "❌ Anonymous group ka rank card nahi banta.", auto_delete=True)
-            return
-        target = await DB.find_user_by_username(arg)
-        if not target:
-            await safe_reply(update, context, "❌ Ye user abhi bot me registered nahi hai.", auto_delete=True)
-            return
-    elif arg.isdigit():
-        if arg == ANON_GROUP_ID:
-            await safe_reply(update, context, "❌ Anonymous group ka rank card nahi banta.", auto_delete=True)
-            return
-        target = await DB.find_user_by_id(arg)
-        if not target:
-            await safe_reply(update, context, "❌ Ye Telegram ID bot me registered nahi hai.", auto_delete=True)
-            return
+        target = await rt().db.find_user_by_username(arg)
+    elif arg.isdigit() and arg != ANON_GROUP_ID:
+        target = await rt().db.find_user_by_id(arg)
     else:
         if is_anonymous_group_actor(update.effective_user):
-            await safe_reply(update, context, "⚠️ Group anonymous mode me /rank nahi chalega — apni profile se try karein.", auto_delete=True)
             return
-        target = await DB.get_user(update.effective_user)
-    await send_rank_card(update, context, target)
-
-
-async def cmd_leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /leaderboard [1|2|3|rich|guild|level]."""
-    if not update.effective_user or not SESSIONS.command_limiter.allow(str(update.effective_user.id)):
+        target = await rt().db.get_user(update.effective_user)
+    if not target:
+        await safe_reply(update, context, "❌ Ye user bot me registered nahi hai.", auto_delete=True)
         return
-    if not is_anonymous_group_actor(update.effective_user):
-        await DB.get_user(update.effective_user)
-    arg = (context.args[0] if context.args else "").lower()
-    page = 2 if arg in ("2", "guild", "guilds") else (3 if arg in ("3", "level", "xp") else 1)
-    text, markup = await build_leaderboard_view(page, update.effective_user.id)
+    await send_rank_card(update, context, target["telegram_id"])
+
+
+async def cmd_bal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = await build_wallet_view(u["telegram_id"])
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
-async def cmd_checkin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /checkin daily $1,000 + 50 XP reward."""
-    if not allow_command(update):
+async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
         return
-    _, text, markup, _ = await handle_checkin_logic(update.effective_user)
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = await build_history_view(u["telegram_id"], u["name"])
+    await safe_reply(update, context, text, markup, auto_delete=True)
+
+
+async def cmd_leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not rt().sessions.command_limiter.allow(str(update.effective_user.id)):
+        return
+    if not is_anonymous_group_actor(update.effective_user):
+        await rt().db.get_user(update.effective_user)
+    arg = (context.args[0] if context.args else "").lower()
+    page = 2 if arg in ("2", "guild", "guilds") else (3 if arg in ("3", "level", "xp") else 1)
+    text, markup = await build_leaderboard_view(page, str(update.effective_user.id))
+    await safe_reply(update, context, text, markup, auto_delete=True)
+
+
+async def _do_checkin(tg_user: TgUser) -> tuple[bool, str, InlineKeyboardMarkup, str]:
+    ok, u, reward, streak_bonus = await rt().db.claim_checkin(tg_user)
+    next_in = get_time_until_midnight_ist()
+    lv = get_level_info(u["xp"])
+    if not ok:
+        text = (
+            f"● ⏳ <b>{sb('ALREADY CLAIMED')}</b>\n{TOP_DIV}\n"
+            f"➤ <b>{sc('streak')}</b> › 🔥 <code>{u['checkin_streak']}</code> day(s)\n"
+            f"➤ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code>\n"
+            f"⏳ <b>{sc('next claim')}</b> › <code>{next_in}</code> <i>(12:00 AM IST)</i>"
+        )
+        return False, text, kb([[btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")]]), next_in
+    text = (
+        f"● 🎁 <b>{sb('DAILY CHECK-IN')}</b>\n{TOP_DIV}\n"
+        f"➤ <b>{sc('base')}</b> › <code>+${fmt(CONFIG['CHECKIN_REWARD'])}</code> · "
+        f"<b>{sc('streak')}</b> › 🔥 <code>{u['checkin_streak']}d</code> (<code>+${fmt(streak_bonus)}</code>)\n"
+        f"➤ <b>{sc('total')}</b> › <b>+${fmt(reward)}</b> &amp; <code>+{CONFIG['XP']['CHECKIN']} XP</code>\n"
+        f"➤ <b>{sc('balance')}</b> › <code>${fmt(u['balance'])}</code> · Lv.{lv['level']}\n"
+        f"{build_progress_bar(lv['currentXp'], lv['neededXp'])}\n{MID_DIV}\n"
+        f"⏳ <b>{sc('next claim')}</b> › <code>{next_in}</code>"
+    )
+    return True, text, kb([[btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"✦ 📜 {sc('history')} ✦", "act_history")]]), next_in
+
+
+async def cmd_checkin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    _, text, markup, _ = await _do_checkin(update.effective_user)
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
 async def cmd_guide(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /guide [1|2|3|4]."""
-    if not update.effective_user or not SESSIONS.command_limiter.allow(str(update.effective_user.id)):
+    if not update.effective_user or not rt().sessions.command_limiter.allow(str(update.effective_user.id)):
         return
     arg = (context.args[0] if context.args else "").lower()
-    page = 2 if arg in ("2", "game", "games") else (3 if arg in ("3", "card", "cards", "pvp") else (4 if arg in ("4", "level", "xp", "rules") else 1))
+    page = 2 if arg in ("2", "games") else (3 if arg in ("3", "pvp", "guild") else (4 if arg in ("4", "xp", "rules") else 1))
     text, markup = build_guide_view(page)
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
 async def cmd_dice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /dice <amount> multiplier game (1x–6x)."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    user_id = str(update.effective_user.id)
-    lock_key = f"dice_{user_id}"
-    if lock_key in SESSIONS.active_locks:
+    tid = str(update.effective_user.id)
+    lock_key = f"dice_{tid}"
+    if lock_key in rt().sessions.active_locks:
         await safe_reply(update, context, f"⏳ <i>{sc('wait')} — pehla roll khatam hone dein.</i>")
         return
     amount = is_valid_int_amount(context.args[0]) if context.args else None
     if amount is None or amount < CONFIG["DICE_MIN_BET"]:
-        await safe_reply(
-            update, context,
-            f"● 🎲 <b>{sb('DICE BET')}</b>\n{MID_DIV}\n"
-            f"➤ <b>{sc('usage')}</b> › <code>/dice 1000</code>\n"
-            f"➤ <b>{sc('min bet')}</b> › <code>${fmt(CONFIG['DICE_MIN_BET'])}</code> · <b>{sc('limit')}</b> › <code>{CONFIG['DICE_DAILY_LIMIT']}/day</code>",
-        )
+        await safe_reply(update, context, f"🎲 <b>{sb('DICE BET')}</b>\nUsage: <code>/dice 1000</code> · Min: <code>${fmt(CONFIG['DICE_MIN_BET'])}</code>")
         return
-    user = await DB.get_user(update.effective_user)
-    if user["daily"]["diceUsed"] >= CONFIG["DICE_DAILY_LIMIT"]:
-        await safe_reply(
-            update, context,
-            f"● 🚫 <b>{sb('LIMIT REACHED')}</b>\n{MID_DIV}\n"
-            f"➤ <b>{sc('rolls left')}</b> › <code>0/{CONFIG['DICE_DAILY_LIMIT']}</code>\n"
-            f"➤ <b>{sc('reset')}</b> › <code>{get_time_until_midnight_ist()}</code> <i>(12:00 AM IST)</i>",
-        )
+    await rt().db.get_user(update.effective_user)
+    status, u = await rt().db.try_start_dice(tid, amount)
+    if status == "limit":
+        await safe_reply(update, context, f"🚫 Daily dice limit reached (0/{CONFIG['DICE_DAILY_LIMIT']}). Reset: <code>{get_time_until_midnight_ist()}</code>")
         return
-    locked = await DB.users.find_one_and_update(
-        {"telegramId": user_id, "balance": {"$gte": amount}, "daily.date": get_today_ist(), "daily.diceUsed": {"$lt": CONFIG["DICE_DAILY_LIMIT"]}},
-        {"$inc": {"balance": -amount, "daily.diceUsed": 1}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not locked:
-        await safe_reply(update, context, f"● ❌ <b>{sb('LOW BALANCE')}</b>\n{MID_DIV}\n➤ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>")
+    if status == "balance":
+        await safe_reply(update, context, f"❌ Low balance! Current: <code>${fmt(u['balance'])}</code>")
         return
 
-    SESSIONS.active_locks.add(lock_key)
+    rt().sessions.active_locks.add(lock_key)
     try:
-        dice_msg = await context.bot.send_dice(
-            chat_id=update.effective_chat.id,
-            reply_to_message_id=update.effective_message.message_id,
-        )
+        dice_msg = await context.bot.send_dice(chat_id=update.effective_chat.id, reply_to_message_id=update.effective_message.message_id)
         rolled = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
-        await asyncio.sleep(3.2)
-        payout = amount * rolled
-        xp_gain = CONFIG["XP"]["GAME_WIN"] if rolled > 1 else CONFIG["XP"]["GAME_PLAY"]
-        final = await DB.users.find_one_and_update(
-            {"telegramId": user_id},
-            {"$inc": {"balance": payout, "wins": 1 if rolled > 1 else 0, "xp": xp_gain}},
-            return_document=ReturnDocument.AFTER,
-        )
-        left = max(0, CONFIG["DICE_DAILY_LIMIT"] - final["daily"]["diceUsed"])
+        await asyncio.sleep(3.0)
+        final = await rt().db.settle_dice(tid, amount, rolled)
+        left = max(0, CONFIG["DICE_DAILY_LIMIT"] - final["daily_dice_used"])
         lv = get_level_info(final["xp"])
-        status = f"😐 <b>1x · {sc('same return')}</b> <i>(+{xp_gain} XP)</i>" if rolled == 1 else f"🔥 <b>{rolled}x · {sc('win')}</b> <i>(+{xp_gain} XP)</i>"
         await safe_reply(
             update, context,
-            f"● 🎲 <b>{sb('DICE')} · {rolled}</b>\n{MID_DIV}\n{status}\n"
-            f"➤ <b>{sc('bet')}</b> › <code>${fmt(amount)}</code> → <b>${fmt(payout)}</b>\n"
-            f"➤ <b>{sc('balance')}</b> › <code>${fmt(final['balance'])}</code> · Lv.{lv['level']}\n"
-            f"➤ <b>{sc('rolls left')}</b> › <code>{left}/{CONFIG['DICE_DAILY_LIMIT']}</code>",
+            f"● 🎲 <b>{sb('DICE')} · {rolled}</b>\n{MID_DIV}\n"
+            f"{'🔥 <b>' + str(rolled) + 'x WIN</b>' if rolled > 1 else '😐 <b>1x RETURN</b>'}\n"
+            f"➤ Bet <code>${fmt(amount)}</code> → Payout <code>${fmt(amount * rolled)}</code>\n"
+            f"➤ Bal <code>${fmt(final['balance'])}</code> · Lv.{lv['level']} · Left <code>{left}/{CONFIG['DICE_DAILY_LIMIT']}</code>",
         )
     except Exception as exc:
-        logger.exception("Dice error for %s: %s", user_id, exc)
-        await DB.users.update_one({"telegramId": user_id}, {"$inc": {"balance": amount, "daily.diceUsed": -1}})
+        await rt().db.refund_dice(tid, amount)
+        rt().log.exception("Dice failed: %s", exc)
     finally:
-        SESSIONS.active_locks.discard(lock_key)
+        rt().sessions.active_locks.discard(lock_key)
 
 
 async def run_jackpot_spin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Execute animated 3-reel anime jackpot spin with atomic quota deduction."""
     tg_user = update.effective_user
     if not tg_user or is_anonymous_group_actor(tg_user):
         return
-    user_id = str(tg_user.id)
-    lock_key = f"jp_{user_id}"
+    tid = str(tg_user.id)
+    lock_key = f"jp_{tid}"
     query = update.callback_query
-    if lock_key in SESSIONS.active_locks:
+    if lock_key in rt().sessions.active_locks:
         if query:
-            await safe_answer(query, "⏳ Spin chal raha hai, thoda rukiyega!", show_alert=True)
-        else:
-            await safe_reply(update, context, f"⏳ <i>{sc('wait')} — pehla spin khatam hone dein.</i>")
+            await safe_answer(query, "⏳ Spin chal raha hai!", show_alert=True)
         return
-
-    existing = await DB.get_user(tg_user)
-    locked = await DB.users.find_one_and_update(
-        {"telegramId": user_id, "daily.date": get_today_ist(), "daily.jackpotUsed": {"$lt": CONFIG["JACKPOT_DAILY_LIMIT"]}},
-        {"$inc": {"daily.jackpotUsed": 1}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not locked:
-        reset_in = get_time_until_midnight_ist()
+    await rt().db.get_user(tg_user)
+    ok, locked = await rt().db.try_start_jackpot(tid)
+    if not ok:
+        msg = f"🚫 Jackpot limit reached! Reset: {get_time_until_midnight_ist()}"
         if query:
-            await safe_answer(query, f"🚫 Limit reached! Reset in {reset_in}", show_alert=True)
-        await safe_reply(
-            update, context,
-            f"● 🚫 <b>{sb('JACKPOT LIMIT REACHED')}</b>\n{TOP_DIV}\n"
-            f"<i>{esc(trim_name(existing['name'], 18))} — aaj ke saare spins khatam ho gaye.</i>\n"
-            f"➤ <b>{sc('spins left')}</b> › <code>0/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>\n"
-            f"➤ <b>{sc('balance')}</b> › <code>${fmt(existing['balance'])}</code>\n{MID_DIV}\n"
-            f"⏳ <b>{sc('next reset')}</b> › <code>{reset_in}</code> <i>(12:00 AM IST)</i>",
-        )
+            await safe_answer(query, msg, show_alert=True)
+        await safe_reply(update, context, msg)
         return
-
     if query:
-        await safe_answer(query, "🎰 Jackpot spinning...")
+        await safe_answer(query, "🎰 Spinning...")
 
-    SESSIONS.active_locks.add(lock_key)
-    length = len(JACKPOT_ICONS)
-    icon_at = lambda idx: JACKPOT_ICONS[idx % length]
-    spin_num = locked["daily"]["jackpotUsed"]
-    pname = esc(trim_name(locked["name"], 18))
+    rt().sessions.active_locks.add(lock_key)
+    n = len(JACKPOT_ICONS)
+    icon_at = lambda i: JACKPOT_ICONS[i % n]
+    spin_no = locked["daily_jackpot_used"]
 
-    def render_frame(reels: list[int], locked_flags: list[bool], status_txt: str, pct: int) -> str:
+    def frame(reels: list[int], locks: list[bool], txt: str, pct: int) -> str:
         top = [icon_at(i - 1) for i in reels]
-        mid = [f"【{icon_at(i)}】" if locked_flags[pos] else f" {icon_at(i)} " for pos, i in enumerate(reels)]
+        mid = [f"【{icon_at(i)}】" if locks[p] else f" {icon_at(i)} " for p, i in enumerate(reels)]
         bot = [icon_at(i + 1) for i in reels]
-        locks = " · ".join("🔒" if f else "↻" for f in locked_flags)
         return (
             f"● 🎰 <b>{sb('ANIME JACKPOT')}</b>\n{TOP_DIV}\n"
-            f"<i>{pname} · {sc('spin')} #{spin_num}/{CONFIG['JACKPOT_DAILY_LIMIT']}</i>\n{MID_DIV}\n"
-            f"▫   {top[0]}   ·   {top[1]}   ·   {top[2]}   ▫\n"
+            f"<i>{esc(trim_name(locked['name'], 16))} · Spin #{spin_no}/{CONFIG['JACKPOT_DAILY_LIMIT']}</i>\n{MID_DIV}\n"
+            f"▫ {top[0]} · {top[1]} · {top[2]} ▫\n"
             f"▸ {mid[0]} ┃ {mid[1]} ┃ {mid[2]} ◂\n"
-            f"▫   {bot[0]}   ·   {bot[1]}   ·   {bot[2]}   ▫\n{MID_DIV}\n"
-            f"[ {locks} ] <i>{status_txt}</i>\n{build_progress_bar(pct, 100, 10)}\n"
-            f"<i>3/3 = ${fmt(CONFIG['JACKPOT_WIN_3'])} · 2/3 = ${fmt(CONFIG['JACKPOT_WIN_2'])}</i>"
+            f"▫ {bot[0]} · {bot[1]} · {bot[2]} ▫\n{MID_DIV}\n"
+            f"<i>{txt}</i>\n{build_progress_bar(pct, 100, 10)}"
         )
 
-    sent_msg: Message | None = None
+    sent: Message | None = None
     try:
-        r1, r2, r3 = random.randrange(length), random.randrange(length), random.randrange(length)
-        near_win = r1 == r2
-        sent_msg = await safe_reply(
-            update, context,
-            render_frame([random.randrange(length) for _ in range(3)], [False, False, False], sc("starting reels..."), 10),
-        )
+        r1, r2, r3 = random.randrange(n), random.randrange(n), random.randrange(n)
+        sent = await safe_reply(update, context, frame([random.randrange(n) for _ in range(3)], [False, False, False], "starting reels...", 15))
 
-        async def edit_frame(text: str) -> None:
-            if sent_msg is None:
-                return
-            try:
-                await with_retry(lambda: context.bot.edit_message_text(chat_id=sent_msg.chat_id, message_id=sent_msg.message_id, text=text, parse_mode=ParseMode.HTML), retries=1)
-            except Exception:
-                pass
+        async def edit(text: str) -> None:
+            if sent:
+                try:
+                    await with_retry(lambda: context.bot.edit_message_text(chat_id=sent.chat_id, message_id=sent.message_id, text=text, parse_mode=ParseMode.HTML), retries=1)
+                except Exception:
+                    pass
 
-        await asyncio.sleep(0.75)
-        await edit_frame(render_frame([random.randrange(length) for _ in range(3)], [False, False, False], sc("spinning fast..."), 30))
+        await asyncio.sleep(0.7)
+        await edit(frame([r1, random.randrange(n), random.randrange(n)], [True, False, False], f"reel 1 locked · {icon_at(r1)}", 50))
         await asyncio.sleep(0.8)
-        await edit_frame(render_frame([r1, random.randrange(length), random.randrange(length)], [True, False, False], f"{sc('reel 1 locked')} · {icon_at(r1)}", 55))
+        await edit(frame([r1, r2, random.randrange(n)], [True, True, False], "2/3 matched — slowing reel 3!" if r1 == r2 else "reel 2 locked", 82))
         await asyncio.sleep(0.85)
-        st3 = f"⚡ {sc('2/3 matched! slowing reel 3...')}" if near_win else f"{sc('reel 2 locked')} · {icon_at(r1)} {icon_at(r2)}"
-        await edit_frame(render_frame([r1, r2, random.randrange(length)], [True, True, False], st3, 80))
-        if near_win:
-            await asyncio.sleep(0.8)
-            await edit_frame(render_frame([r1, r2, random.randrange(length)], [True, True, False], f"🔥 {sc('mega jackpot tension...')}", 92))
-            await asyncio.sleep(0.9)
-        else:
-            await asyncio.sleep(0.85)
 
         if r1 == r2 == r3:
-            reward = CONFIG["JACKPOT_WIN_3"]
-            header = f"🏆 <b>{sb('MEGA JACKPOT')}</b>"
-            banner = f"<blockquote>🎆 <b>3/3 · {sc('all icons matched')}!</b>\n🔥 <b>{sc('mega prize')} › +${fmt(reward)}</b></blockquote>"
+            reward, head, lbl = CONFIG["JACKPOT_WIN_3"], f"🏆 <b>{sb('MEGA JACKPOT')}</b>", "Mega Jackpot 3/3"
         elif r1 == r2 or r2 == r3 or r1 == r3:
-            reward = CONFIG["JACKPOT_WIN_2"]
-            header = f"✨ <b>{sb('DOUBLE MATCH')}</b>"
-            banner = f"<blockquote>✨ <b>2/3 · {sc('icons matched')}!</b>\n💵 <b>{sc('win prize')} › +${fmt(reward)}</b></blockquote>"
+            reward, head, lbl = CONFIG["JACKPOT_WIN_2"], f"✨ <b>{sb('DOUBLE MATCH')}</b>", "Double Match 2/3"
         else:
-            reward = 0
-            header = f"💀 <b>{sb('NO MATCH')}</b>"
-            banner = f"<blockquote>💀 <b>{sc('all icons different')}</b>\n<i>Better luck on the next spin!</i></blockquote>"
-
-        xp_gain = CONFIG["XP"]["GAME_WIN"] if reward > 0 else CONFIG["XP"]["GAME_PLAY"]
-        final = await DB.users.find_one_and_update(
-            {"telegramId": user_id},
-            {"$inc": {"balance": reward, "wins": 1 if reward > 0 else 0, "losses": 1 if reward == 0 else 0, "xp": xp_gain}},
-            return_document=ReturnDocument.AFTER,
+            reward, head, lbl = 0, f"💀 <b>{sb('NO MATCH')}</b>", "No match"
+        final = await rt().db.settle_jackpot(tid, reward, lbl)
+        left = max(0, CONFIG["JACKPOT_DAILY_LIMIT"] - final["daily_jackpot_used"])
+        res_text = (
+            f"● {head}\n{TOP_DIV}\n"
+            f"▸ 【{icon_at(r1)}】 ┃ 【{icon_at(r2)}】 ┃ 【{icon_at(r3)}】 ◂\n{MID_DIV}\n"
+            f"➤ Prize: <code>+${fmt(reward)}</code> · Bal: <code>${fmt(final['balance'])}</code> · Left: <code>{left}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>"
         )
-        before_lv = get_level_info(final["xp"] - xp_gain)
-        lv = get_level_info(final["xp"])
-        left = max(0, CONFIG["JACKPOT_DAILY_LIMIT"] - final["daily"]["jackpotUsed"])
-        lvl_up = f"\n🎉 <b>{sc('level up')}</b> › Lv. {before_lv['level']} → <b>Lv. {lv['level']}</b>" if lv["level"] > before_lv["level"] else ""
-        final_text = (
-            f"● {header}\n{TOP_DIV}\n<i>{pname} · {sc('spin')} #{spin_num}/{CONFIG['JACKPOT_DAILY_LIMIT']}</i>\n{MID_DIV}\n"
-            f"▫   {icon_at(r1 - 1)}   ·   {icon_at(r2 - 1)}   ·   {icon_at(r3 - 1)}   ▫\n"
-            f"▸ 【{icon_at(r1)}】 ┃ 【{icon_at(r2)}】 ┃ 【{icon_at(r3)}】 ◂\n"
-            f"▫   {icon_at(r1 + 1)}   ·   {icon_at(r2 + 1)}   ·   {icon_at(r3 + 1)}   ▫\n{MID_DIV}\n{banner}\n"
-            f"➤ <b>{sc('prize')}</b> › <code>+${fmt(reward)}</code>  |  <b>{sc('bonus')}</b> › <code>+{xp_gain} XP</code>\n"
-            f"➤ <b>{sc('balance')}</b> › <code>${fmt(final['balance'])}</code> · Lv.{lv['level']}{lvl_up}\n"
-            f"➤ <b>{sc('spins left')}</b> › <code>{left}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>\n{MID_DIV}\n"
-            f"<i>{sc('aniverse arena')} · {get_timestamp_ist()}</i>"
-        )
-        rows = [[btn(f"✦ 🎰 {sc('spin again')} ({left}) ✦", f"jp_again_{user_id}")]] if left > 0 else []
-        rows.append([btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")])
-        markup = kb(rows)
-        if sent_msg:
+        rows = [[btn(f"✦ 🎰 {sc('spin again')} ({left}) ✦", f"jp_again_{tid}")]] if left > 0 else []
+        rows.append([btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")])
+        if sent:
             try:
-                await context.bot.edit_message_text(chat_id=sent_msg.chat_id, message_id=sent_msg.message_id, text=final_text, parse_mode=ParseMode.HTML, reply_markup=markup)
+                await context.bot.edit_message_text(chat_id=sent.chat_id, message_id=sent.message_id, text=res_text, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
                 return
             except Exception:
                 pass
-        await safe_reply(update, context, final_text, markup)
+        await safe_reply(update, context, res_text, kb(rows))
     except Exception as exc:
-        if sent_msg is None:
-            await DB.users.update_one({"telegramId": user_id}, {"$inc": {"daily.jackpotUsed": -1}})
-        logger.exception("Jackpot error: %s", exc)
+        if sent is None:
+            await rt().db.refund_jackpot(tid)
+        rt().log.exception("Jackpot error: %s", exc)
     finally:
-        SESSIONS.active_locks.discard(lock_key)
+        rt().sessions.active_locks.discard(lock_key)
 
 
 async def cmd_jackpot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /jackpot spin."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
     await run_jackpot_spin(update, context)
 
 
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /quiz <easy|medium|hard> <amount>."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    user_id = str(update.effective_user.id)
-    lock_key = f"quiz_{user_id}"
-    if lock_key in SESSIONS.active_locks:
-        await safe_reply(update, context, f"⏳ <i>{sc('wait')} — aapka quiz start ho raha hai.</i>")
-        return
-    user = await DB.get_user(update.effective_user)
+    tid = str(update.effective_user.id)
+    u = await rt().db.get_user(update.effective_user)
     args = context.args or []
-    if not args:
-        await safe_reply(update, context, build_quiz_syntax_text(user))
+    if len(args) != 2 or args[0].lower() not in QUIZ_MODE_ICON:
+        await safe_reply(update, context, f"🧠 <b>{sb('QUIZ BET')}</b>\nSyntax: <code>/quiz [easy|medium|hard] [amount]</code>\nEasy 2x · Med 3x · Hard 4x · Min <code>${fmt(CONFIG['QUIZ_MIN_BET'])}</code>")
         return
-    mode = args[0].lower()
-    amount = is_valid_int_amount(args[1]) if len(args) == 2 else None
-    if len(args) != 2 or mode not in QUIZ_MODE_ICON or amount is None:
-        await safe_reply(update, context, build_quiz_syntax_text(user, "Invalid syntax — sahi format follow karein."))
+    mode, amount = args[0].lower(), is_valid_int_amount(args[1])
+    if amount is None or amount < CONFIG["QUIZ_MIN_BET"]:
+        await safe_reply(update, context, f"❌ Minimum bet <code>${fmt(CONFIG['QUIZ_MIN_BET'])}</code>.")
         return
-    if amount < CONFIG["QUIZ_MIN_BET"]:
-        await safe_reply(update, context, build_quiz_syntax_text(user, f"Minimum bet ${fmt(CONFIG['QUIZ_MIN_BET'])} honi chahiye."))
+    status, locked = await rt().db.try_start_quiz(tid, amount)
+    if status == "limit":
+        await safe_reply(update, context, f"🚫 Quiz limit reached (0/{CONFIG['QUIZ_DAILY_LIMIT']}).")
         return
-    if user["daily"]["quizUsed"] >= CONFIG["QUIZ_DAILY_LIMIT"]:
-        await safe_reply(update, context, f"● 🚫 <b>{sb('QUIZ LIMIT REACHED')}</b>\n{MID_DIV}\n➤ <b>{sc('left today')}</b> › <code>0/{CONFIG['QUIZ_DAILY_LIMIT']}</code>\n➤ <b>{sc('reset')}</b> › <code>{get_time_until_midnight_ist()}</code>")
+    if status == "balance":
+        await safe_reply(update, context, f"❌ Low balance: <code>${fmt(u['balance'])}</code>")
         return
-
-    SESSIONS.active_locks.add(lock_key)
-    try:
-        locked = await DB.users.find_one_and_update(
-            {"telegramId": user_id, "balance": {"$gte": amount}, "daily.date": get_today_ist(), "daily.quizUsed": {"$lt": CONFIG["QUIZ_DAILY_LIMIT"]}},
-            {"$inc": {"balance": -amount, "daily.quizUsed": 1}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not locked:
-            await safe_reply(update, context, f"● ❌ <b>{sb('LOW BALANCE')}</b>\n{MID_DIV}\n➤ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>")
-            return
-        item = random.choice(QUIZ_BANK[mode])
-        mult = CONFIG["QUIZ_MULTIPLIERS"][mode]
-        payout = amount * mult
-        qz_id = gen_short_id(byte_len=4)
-        SESSIONS.active_quizzes[qz_id] = {
-            "userId": user_id, "mode": mode, "bet": amount, "mult": mult, "payout": payout,
-            "correctIndex": item["a"], "correctText": item["o"][item["a"]], "answered": False,
-        }
-        letters = ("A", "B", "C", "D")
-        markup = kb([[btn(f"{letters[i]}. {opt}", f"qz_ans_{qz_id}_{i}")] for i, opt in enumerate(item["o"])])
-        text = (
-            f"● 🧠 <b>{sb('QUIZ · ' + mode.upper())}</b> {QUIZ_MODE_ICON[mode]}\n{TOP_DIV}\n"
-            f"➤ <b>{sc('player')}</b> › {esc(trim_name(locked['name'], 16))}\n"
-            f"➤ <b>{sc('bet')}</b> › <code>${fmt(amount)}</code> → <b>{sc('payout')}</b> › <code>${fmt(payout)}</code> <i>({mult}x)</i>\n"
-            f"{MID_DIV}\n❓ <b>{esc(item['q'])}</b>\n{MID_DIV}\n"
-            f"<i>Sahi option chunein ({sc('question')} #{locked['daily']['quizUsed']}/{CONFIG['QUIZ_DAILY_LIMIT']}):</i>"
-        )
-        sent = await safe_reply(update, context, text, markup)
-        if sent is None:
-            SESSIONS.active_quizzes.pop(qz_id, None)
-            await DB.users.update_one({"telegramId": user_id}, {"$inc": {"balance": amount, "daily.quizUsed": -1}})
-    finally:
-        SESSIONS.active_locks.discard(lock_key)
+    item = random.choice(QUIZ_BANK[mode])
+    mult = CONFIG["QUIZ_MULTIPLIERS"][mode]
+    qz_id = gen_short_id(byte_len=4)
+    rt().sessions.active_quizzes[qz_id] = {
+        "userId": tid, "mode": mode, "bet": amount, "mult": mult,
+        "payout": amount * mult, "correctIndex": item["a"], "correctText": item["o"][item["a"]], "answered": False,
+    }
+    markup = kb([[btn(f"{('A', 'B', 'C', 'D')[i]}. {opt}", f"qz_ans_{qz_id}_{i}")] for i, opt in enumerate(item["o"])])
+    sent = await safe_reply(
+        update, context,
+        f"● 🧠 <b>{sb('QUIZ · ' + mode.upper())}</b> {QUIZ_MODE_ICON[mode]}\n{TOP_DIV}\n"
+        f"Bet: <code>${fmt(amount)}</code> → Payout: <code>${fmt(amount * mult)}</code> ({mult}x)\n{MID_DIV}\n❓ <b>{esc(item['q'])}</b>",
+        markup,
+    )
+    if sent is None:
+        rt().sessions.active_quizzes.pop(qz_id, None)
+        await rt().db.refund_quiz(tid, amount)
 
 
 async def cmd_bid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /bid <amount> <easy|medium|hard> 3x3 Mines Arena."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    user_id = str(update.effective_user.id)
-    lock_key = f"bid_cmd_{user_id}"
-    if lock_key in SESSIONS.active_locks:
-        await safe_reply(update, context, f"⏳ <i>{sc('wait')} — game start ho raha hai.</i>")
+    tid = str(update.effective_user.id)
+    u = await rt().db.get_user(update.effective_user)
+    args = context.args or []
+    amount = is_valid_int_amount(args[0]) if len(args) == 2 else None
+    mode_key = args[1].lower() if len(args) == 2 else ""
+    mode = CONFIG["BID_MODES"].get(mode_key)
+    if amount is None or not mode:
+        await safe_reply(update, context, f"💣 <b>{sb('MINES ARENA')}</b>\nSyntax: <code>/bid [amount] [easy|medium|hard]</code>\nRange: <code>${fmt(CONFIG['BID_MIN_BET'])}–${fmt(CONFIG['BID_MAX_BET'])}</code>")
         return
-    SESSIONS.active_locks.add(lock_key)
-    try:
-        user = await DB.get_user(update.effective_user)
-        args = context.args or []
-        if not args:
-            await safe_reply(update, context, build_bid_usage_text(user))
-            return
-        amount = is_valid_int_amount(args[0])
-        mode_key = args[1].lower() if len(args) == 2 else ""
-        mode = CONFIG["BID_MODES"].get(mode_key)
-        if len(args) != 2 or amount is None or not mode:
-            await safe_reply(update, context, build_bid_usage_text(user, "Invalid syntax — sahi format follow karein."))
-            return
-        if amount < CONFIG["BID_MIN_BET"]:
-            await safe_reply(update, context, build_bid_usage_text(user, f"Minimum bet ${fmt(CONFIG['BID_MIN_BET'])} hai."))
-            return
-        if amount > CONFIG["BID_MAX_BET"]:
-            await safe_reply(update, context, build_bid_usage_text(user, f"Maximum bet ${fmt(CONFIG['BID_MAX_BET'])} (1 lakh) hai."))
-            return
-        locked = await DB.users.find_one_and_update(
-            {"telegramId": user_id, "balance": {"$gte": amount}},
-            {"$inc": {"balance": -amount}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not locked:
-            await safe_reply(update, context, f"『 ❌ <b>{sb('LOW BALANCE')}</b> 』\n{MID_DIV}\n▸ <b>{sc('required')}</b> › <code>${fmt(amount)}</code>\n▸ <b>{sc('balance')}</b> › <code>${fmt(user['balance'])}</code>")
-            return
-        bombs = random.sample(range(9), k=mode["bombs"])
-        game_id = gen_short_id(byte_len=4)
-        game = {
-            "id": game_id, "userId": user_id, "name": locked["name"], "modeKey": mode_key,
-            "modeLabel": mode["label"], "modeIcon": mode["icon"], "bet": amount,
-            "step_mult": mode["step_mult"], "bombs": bombs, "safeTotal": 9 - mode["bombs"],
-            "opened": [], "active": True, "busy": False,
-        }
-        SESSIONS.active_mines[game_id] = game
-        sent = await safe_reply(update, context, build_mine_board_text(game), build_mine_keyboard(game))
-        if sent is None:
-            SESSIONS.active_mines.pop(game_id, None)
-            await DB.users.update_one({"telegramId": user_id}, {"$inc": {"balance": amount}})
-    finally:
-        SESSIONS.active_locks.discard(lock_key)
+    if not (CONFIG["BID_MIN_BET"] <= amount <= CONFIG["BID_MAX_BET"]):
+        await safe_reply(update, context, f"❌ Bet must be between <code>${fmt(CONFIG['BID_MIN_BET'])}</code> and <code>${fmt(CONFIG['BID_MAX_BET'])}</code>.")
+        return
+    ok, locked = await rt().db.try_start_bid(tid, amount)
+    if not ok:
+        await safe_reply(update, context, f"❌ Low balance: <code>${fmt(u['balance'])}</code>")
+        return
+    game_id = gen_short_id(byte_len=4)
+    game = {
+        "id": game_id, "userId": tid, "name": locked["name"], "modeKey": mode_key,
+        "modeLabel": mode["label"], "modeIcon": mode["icon"], "bet": amount,
+        "step_mult": mode["step_mult"], "bombs": random.sample(range(9), k=mode["bombs"]),
+        "safeTotal": 9 - mode["bombs"], "opened": [], "active": True, "busy": False,
+    }
+    rt().sessions.active_mines[game_id] = game
+    text, markup = build_mine_board(game)
+    if await safe_reply(update, context, text, markup) is None:
+        rt().sessions.active_mines.pop(game_id, None)
+        await rt().db.refund_bid(tid, amount)
 
 
 async def cmd_attack(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /attack @user [min_bet] or reply."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    p1_id = str(update.effective_user.id)
-    lock_key = f"atk_cmd_{p1_id}"
-    if lock_key in SESSIONS.active_locks:
-        await safe_reply(update, context, f"⏳ <i>{sc('wait')} — pehla challenge bhej rahe hain.</i>")
+    await cleanup_expired_duels(context.application)
+    p1 = await rt().db.get_user(update.effective_user)
+    args = context.args or []
+    reply = update.effective_message.reply_to_message
+    target: dict[str, Any] | None = None
+    raw_amt: str | None = None
+    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID:
+        target = await rt().db.get_user(reply.from_user)
+        raw_amt = args[0] if args else None
+    elif args and args[0].startswith("@"):
+        target = await rt().db.find_user_by_username(args[0])
+        raw_amt = args[1] if len(args) > 1 else None
+    if not target:
+        await safe_reply(update, context, f"⚔️ <b>{sb('ARENA DUEL')}</b>\nSyntax: <code>/attack @user</code> (ya reply) · Min bal: <code>${fmt(CONFIG['ATTACK_MIN_BAL'])}</code>")
         return
-    SESSIONS.active_locks.add(lock_key)
-    try:
-        await cleanup_expired_duels(context.application)
-        p1 = await DB.get_user(update.effective_user)
-        args = context.args or []
-        reply = update.effective_message.reply_to_message
-        target: dict[str, Any] | None = None
-        raw_amount: str | None = None
-
-        if reply and reply.from_user:
-            if reply.from_user.is_bot or str(reply.from_user.id) == ANON_GROUP_ID:
-                await safe_reply(update, context, build_attack_usage_text(p1, "Is target par attack nahi kar sakte."))
-                return
-            target = await DB.get_user(reply.from_user)
-            raw_amount = args[0] if args else None
-        elif args and args[0].startswith("@"):
-            target = await DB.find_user_by_username(args[0])
-            if not target:
-                await safe_reply(update, context, build_attack_usage_text(p1, "Ye user bot me registered nahi hai. Unke msg par reply karein."))
-                return
-            raw_amount = args[1] if len(args) > 1 else None
-        else:
-            await safe_reply(update, context, build_attack_usage_text(p1))
+    if target["telegram_id"] == p1["telegram_id"]:
+        await safe_reply(update, context, "❌ Khud par attack nahi kar sakte.")
+        return
+    req_bal = CONFIG["ATTACK_MIN_BAL"]
+    if raw_amt is not None:
+        parsed = is_valid_int_amount(raw_amt)
+        if parsed is None or parsed < CONFIG["ATTACK_MIN_BAL"]:
+            await safe_reply(update, context, f"❌ Minimum duel bet <code>${fmt(CONFIG['ATTACK_MIN_BAL'])}</code>.")
             return
-
-        if target["telegramId"] == p1["telegramId"]:
-            await safe_reply(update, context, build_attack_usage_text(p1, "Khud par attack nahi kar sakte."))
-            return
-        requested_bet = CONFIG["ATTACK_MIN_BAL"]
-        if raw_amount is not None:
-            parsed = is_valid_int_amount(raw_amount)
-            if parsed is None or parsed < CONFIG["ATTACK_MIN_BAL"]:
-                await safe_reply(update, context, build_attack_usage_text(p1, f"Minimum attack bet ${fmt(CONFIG['ATTACK_MIN_BAL'])} hai."))
-                return
-            requested_bet = parsed
-        if SESSIONS.find_user_active_duel(p1["telegramId"]):
-            await safe_reply(update, context, f"『 ⏳ <b>{sb('BUSY IN DUEL')}</b> 』\n{MID_DIV}\n<i>Aap pehle se ek battle me hain!</i>")
-            return
-        if SESSIONS.find_user_active_duel(target["telegramId"]):
-            await safe_reply(update, context, f"『 ⏳ <b>{sb('RIVAL BUSY')}</b> 』\n{MID_DIV}\n<i>{esc(trim_name(target['name'], 16))} abhi kisi aur duel me busy hain!</i>")
-            return
-        if p1["balance"] < requested_bet:
-            await safe_reply(update, context, f"『 ❌ <b>{sb('LOW BALANCE')}</b> 』\n{MID_DIV}\n▸ <b>{sc('required')}</b> › <code>${fmt(requested_bet)}</code>\n▸ <b>{sc('balance')}</b> › <code>${fmt(p1['balance'])}</code>")
-            return
-        if target["balance"] < requested_bet:
-            await safe_reply(update, context, f"『 ❌ <b>{sb('RIVAL LOW BALANCE')}</b> 』\n{MID_DIV}\n<i>{esc(trim_name(target['name'], 16))} ke paas minimum <code>${fmt(requested_bet)}</code> nahi hain.</i>")
-            return
-        used = int(p1["daily"].get("attackUsed", 0))
-        if used >= CONFIG["ATTACK_DAILY_LIMIT"]:
-            await safe_reply(update, context, f"『 🚫 <b>{sb('LIMIT REACHED')}</b> 』\n{MID_DIV}\n▸ <b>{sc('left today')}</b> › <code>0/{CONFIG['ATTACK_DAILY_LIMIT']}</code>\n▸ <b>{sc('reset')}</b> › <code>{get_time_until_midnight_ist()}</code>")
-            return
-
-        duel_id = gen_short_id(byte_len=4)
-        duel = {
-            "id": duel_id, "status": "pending", "created_at": time.monotonic(), "last_action_at": time.monotonic(),
-            "chatId": update.effective_chat.id, "msgId": None,
-            "p1Id": p1["telegramId"], "p1Name": p1["name"], "p1Username": p1.get("username", ""),
-            "p1Level": get_level_info(p1["xp"])["level"], "p1Title": get_display_title(p1),
-            "p1Preview": int(p1["balance"] * CONFIG["ATTACK_STEAL_PERCENT"]),
-            "p2Id": target["telegramId"], "p2Name": target["name"], "p2Username": target.get("username", ""),
-            "p2Level": get_level_info(target["xp"])["level"], "p2Title": get_display_title(target),
-            "p2Preview": int(target["balance"] * CONFIG["ATTACK_STEAL_PERCENT"]),
-            "minBalRequired": requested_bet, "p1Stake": 0, "p2Stake": 0,
-            "round": 1, "turn": 1, "p1Score": 0, "p2Score": 0, "p1Roll": None, "history": [], "rolling": False,
-        }
-        left_today = max(0, CONFIG["ATTACK_DAILY_LIMIT"] - used)
-        markup = kb([[btn(f"✦ ⚔️ {sc('accept')} ✦", f"atk_acc_{duel_id}"), btn(f"✦ 🏳️ {sc('reject')} · -5% ✦", f"atk_dec_{duel_id}")]])
-        SESSIONS.active_attacks[duel_id] = duel
-        sent = await safe_reply(update, context, build_attack_challenge_card(duel, left_today), markup)
-        if sent:
-            duel["msgId"] = sent.message_id
-        else:
-            SESSIONS.active_attacks.pop(duel_id, None)
-    finally:
-        SESSIONS.active_locks.discard(lock_key)
+        req_bal = parsed
+    if rt().sessions.find_active_duel(p1["telegram_id"]) or rt().sessions.find_active_duel(target["telegram_id"]):
+        await safe_reply(update, context, "⏳ One of the players is already in an active duel.")
+        return
+    if p1["balance"] < req_bal or target["balance"] < req_bal:
+        await safe_reply(update, context, f"❌ Dono ke paas minimum <code>${fmt(req_bal)}</code> hona chahiye.")
+        return
+    if p1["daily_attack_used"] >= CONFIG["ATTACK_DAILY_LIMIT"]:
+        await safe_reply(update, context, f"🚫 Daily attack limit reached (0/{CONFIG['ATTACK_DAILY_LIMIT']}).")
+        return
+    duel_id = gen_short_id(byte_len=4)
+    duel = {
+        "id": duel_id, "status": "pending", "created_at": time.monotonic(), "last_action_at": time.monotonic(),
+        "chatId": update.effective_chat.id, "msgId": None,
+        "p1Id": p1["telegram_id"], "p1Name": p1["name"], "p2Id": target["telegram_id"], "p2Name": target["name"],
+        "minBalRequired": req_bal, "p1Stake": 0, "p2Stake": 0,
+        "round": 1, "turn": 1, "p1Score": 0, "p2Score": 0, "p1Roll": None, "history": [], "rolling": False,
+    }
+    text = (
+        f"『 ⚔️ <b>{sb('DUEL SUMMONS')}</b> 』\n{TOP_DIV}\n"
+        f"<b>{esc(trim_name(p1['name'], 14))}</b> vs <b>{esc(trim_name(target['name'], 14))}</b>\n"
+        f"▸ 5-Round Dice · Winner steals <b>25%</b> · Reject = <b>-5%</b> (→ Vault)"
+    )
+    markup = kb([[btn(f"✦ ⚔️ {sc('accept')} ✦", f"atk_acc_{duel_id}"), btn(f"✦ 🏳️ {sc('reject')} · -5% ✦", f"atk_dec_{duel_id}")]])
+    rt().sessions.active_attacks[duel_id] = duel
+    sent = await safe_reply(update, context, text, markup)
+    if sent:
+        duel["msgId"] = sent.message_id
+    else:
+        rt().sessions.active_attacks.pop(duel_id, None)
 
 
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /transfer @user <amount> or reply /transfer <amount>."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    sender_id = str(update.effective_user.id)
-    lock_key = f"txn_cmd_{sender_id}"
-    if lock_key in SESSIONS.active_locks:
-        await safe_reply(update, context, f"⏳ <i>{sc('wait')} — pehla transfer ticket ban raha hai.</i>", auto_delete=True)
+    await cleanup_expired_transfers(context.application)
+    sender = await rt().db.get_user(update.effective_user)
+    args = context.args or []
+    reply = update.effective_message.reply_to_message
+    receiver: dict[str, Any] | None = None
+    raw_amt = ""
+    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID and len(args) == 1:
+        receiver = await rt().db.get_user(reply.from_user)
+        raw_amt = args[0]
+    elif len(args) == 2 and args[0].startswith("@"):
+        receiver = await rt().db.find_user_by_username(args[0])
+        raw_amt = args[1]
+    if not receiver:
+        await safe_reply(update, context, f"💸 <b>{sb('TRANSFER')}</b>\nSyntax: <code>/transfer @user [amount]</code> (ya reply) · Tax: {get_transfer_tax_pct_text()} → Vault", auto_delete=True)
         return
-    SESSIONS.active_locks.add(lock_key)
-    try:
-        await cleanup_expired_transfers(context.application)
-        sender = await DB.get_user(update.effective_user)
-        args = context.args or []
-        reply = update.effective_message.reply_to_message
-        if not args:
-            await safe_reply(update, context, build_transfer_usage_text(sender), auto_delete=True)
-            return
-
-        receiver: dict[str, Any] | None = None
-        raw_amount = ""
-        if reply and reply.from_user:
-            if reply.from_user.is_bot or str(reply.from_user.id) == ANON_GROUP_ID:
-                await safe_reply(update, context, build_transfer_usage_text(sender, "Is account ko transfer nahi kar sakte."), auto_delete=True)
-                return
-            if len(args) != 1:
-                await safe_reply(update, context, build_transfer_usage_text(sender, "Reply karke sirf /transfer [amount] likhein."), auto_delete=True)
-                return
-            receiver = await DB.get_user(reply.from_user)
-            raw_amount = args[0]
-        elif args[0].startswith("@"):
-            if len(args) != 2:
-                await safe_reply(update, context, build_transfer_usage_text(sender, "Sahi format: /transfer @user [amount]"), auto_delete=True)
-                return
-            receiver = await DB.find_user_by_username(args[0])
-            if not receiver:
-                await safe_reply(update, context, build_transfer_usage_text(sender, "Ye user bot me registered nahi hai. Unke msg par reply karein."), auto_delete=True)
-                return
-            raw_amount = args[1]
-        else:
-            await safe_reply(update, context, build_transfer_usage_text(sender, "Kisi ke msg par reply karein ya @username likhein."), auto_delete=True)
-            return
-
-        if receiver["telegramId"] == sender["telegramId"]:
-            await safe_reply(update, context, build_transfer_usage_text(sender, "Khud ko transfer nahi kar sakte."), auto_delete=True)
-            return
-        amount = is_valid_int_amount(raw_amount)
-        if amount is None or amount < CONFIG["TRANSFER_MIN_AMOUNT"]:
-            await safe_reply(update, context, build_transfer_usage_text(sender, f"Minimum transfer ${fmt(CONFIG['TRANSFER_MIN_AMOUNT'])} hai."), auto_delete=True)
-            return
-        pending = SESSIONS.find_user_pending_transfer(sender["telegramId"])
-        if pending:
-            await safe_reply(update, context, f"『 ⏳ <b>{sb('PENDING TRANSFER')}</b> 』\n{MID_DIV}\n<i>Aapka <code>#{pending['id']}</code> abhi pending hai — pehle use Confirm ya Cancel karein.</i>", auto_delete=True)
-            return
-        if sender["balance"] < amount:
-            await safe_reply(update, context, f"『 ❌ <b>{sb('LOW BALANCE')}</b> 』\n{MID_DIV}\n▸ <b>{sc('required')}</b> › <code>${fmt(amount)}</code>\n▸ <b>{sc('balance')}</b> › <code>${fmt(sender['balance'])}</code>", auto_delete=True)
-            return
-
-        txn_id = gen_short_id("TX", byte_len=3)
-        txn = {
-            "id": txn_id, "status": "pending", "created_at": time.monotonic(),
-            "chatId": update.effective_chat.id, "msgId": None,
-            "senderId": sender["telegramId"], "senderName": sender["name"], "senderUsername": sender.get("username", ""),
-            "senderLevel": get_level_info(sender["xp"])["level"], "senderTitle": get_display_title(sender), "senderBalPreview": sender["balance"],
-            "receiverId": receiver["telegramId"], "receiverName": receiver["name"], "receiverUsername": receiver.get("username", ""),
-            "receiverLevel": get_level_info(receiver["xp"])["level"], "receiverTitle": get_display_title(receiver), "receiverBalPreview": receiver["balance"],
-            "amount": amount,
-        }
-        markup = kb([[btn(f"✦ ✓ {sc('confirm send')} ✦", f"txn_ok_{txn_id}")], [btn(f"✕ {sc('cancel')}", f"txn_no_{txn_id}")]])
-        SESSIONS.active_transfers[txn_id] = txn
-        sent = await safe_reply(update, context, build_transfer_confirm_card(txn), markup, auto_delete=True)
-        if sent:
-            txn["msgId"] = sent.message_id
-        else:
-            SESSIONS.active_transfers.pop(txn_id, None)
-    finally:
-        SESSIONS.active_locks.discard(lock_key)
+    if receiver["telegram_id"] == sender["telegram_id"]:
+        await safe_reply(update, context, "❌ Khud ko transfer nahi kar sakte.", auto_delete=True)
+        return
+    amount = is_valid_int_amount(raw_amt)
+    if amount is None or amount < CONFIG["TRANSFER_MIN_AMOUNT"]:
+        await safe_reply(update, context, f"❌ Minimum transfer <code>${fmt(CONFIG['TRANSFER_MIN_AMOUNT'])}</code>.", auto_delete=True)
+        return
+    if rt().sessions.find_pending_transfer(sender["telegram_id"]):
+        await safe_reply(update, context, "⏳ Aapka ek transfer pehle se pending hai.", auto_delete=True)
+        return
+    if sender["balance"] < amount:
+        await safe_reply(update, context, f"❌ Low balance: <code>${fmt(sender['balance'])}</code>", auto_delete=True)
+        return
+    tax, fee_lbl = get_transfer_fee(amount)
+    txn_id = gen_short_id("TX", byte_len=3)
+    txn = {
+        "id": txn_id, "status": "pending", "created_at": time.monotonic(), "chatId": update.effective_chat.id, "msgId": None,
+        "senderId": sender["telegram_id"], "senderName": sender["name"],
+        "receiverId": receiver["telegram_id"], "receiverName": receiver["name"], "amount": amount,
+    }
+    rt().sessions.active_transfers[txn_id] = txn
+    text = (
+        f"『 💸 <b>{sb('TRANSFER CONFIRM')}</b> 』\n{TOP_DIV}\n"
+        f"📤 <b>{esc(trim_name(sender['name'], 14))}</b> → 📥 <b>{esc(trim_name(receiver['name'], 14))}</b>\n"
+        f"▸ Amount: <code>${fmt(amount)}</code> · Tax: {fee_lbl} · Receives: <code>${fmt(amount - tax)}</code>\n<i>Expires in 2m</i>"
+    )
+    sent = await safe_reply(update, context, text, kb([[btn(f"✦ ✓ {sc('confirm send')} ✦", f"txn_ok_{txn_id}")], [btn(f"✕ {sc('cancel')}", f"txn_no_{txn_id}")]]), auto_delete=True)
+    if sent:
+        txn["msgId"] = sent.message_id
+    else:
+        rt().sessions.active_transfers.pop(txn_id, None)
 
 
 async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /store catalog."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    user = await DB.get_user(update.effective_user)
-    text, markup = build_store_main_view(user)
-    await safe_reply(update, context, text, markup, auto_delete=True)
-
-
-async def cmd_auction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /auction (Coming Soon)."""
-    if update.effective_user and not is_anonymous_group_actor(update.effective_user):
-        await DB.get_user(update.effective_user)
-    text, markup = build_coming_soon_view(f"🏛️ <b>{sb('CARD AUCTION')}</b>", "Live anime card auctions & bidding abhi under construction hain. Baad me naye updates ke saath open honge.")
-    await safe_reply(update, context, text, markup, auto_delete=True)
-
-
-async def cmd_betcard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /betcard (Coming Soon)."""
-    if update.effective_user and not is_anonymous_group_actor(update.effective_user):
-        await DB.get_user(update.effective_user)
-    text, markup = build_coming_soon_view(f"🏛️ <b>{sb('BET CARD')}</b>", "Live anime card auctions & bidding abhi under construction hain. Baad me naye updates ke saath open honge.")
-    await safe_reply(update, context, text, markup, auto_delete=True)
-
-
-async def cmd_trade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /trade (Coming Soon)."""
-    if update.effective_user and not is_anonymous_group_actor(update.effective_user):
-        await DB.get_user(update.effective_user)
-    text, markup = build_coming_soon_view(f"🛒 <b>{sb('TRADE MARKET')}</b>", "Player-to-player card trading abhi under construction hai. Baad me naye updates ke saath open hoga.")
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = build_store_main_view(u)
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
 async def cmd_guild(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /guild [create|invite|leave|disband|panel]."""
-    if not allow_command(update):
+    if not allow_cmd(update):
         return
-    SESSIONS.cleanup_guild_invites()
-    user = await DB.get_user(update.effective_user)
+    rt().sessions.cleanup_invites()
+    u = await rt().db.get_user(update.effective_user)
     args = context.args or []
     sub = args[0].lower() if args else ""
-    is_private = update.effective_chat.type == ChatType.PRIVATE
-
-    if not is_private and sub in ("", "panel", "create"):
+    if update.effective_chat.type != ChatType.PRIVATE and sub in ("", "panel", "create"):
         uname = context.bot.username
-        markup = kb([[InlineKeyboardButton(f"✦ 🛡️ {sc('go to anime chat bot')} ✦", url=f"https://t.me/{uname}?start=guild")]]) if uname else None
-        await safe_reply(
-            update, context,
-            f"『 🛡️ <b>{sb('GO TO ANIME CHAT BOT')}</b> 』\n{TOP_DIV}\n"
-            "<i>Guild create &amp; manage karne ke liye bot DM me redirect karein.</i>\n"
-            f"▸ <b>{sc('dm create')}</b> › <code>/guild create Name</code> <i>(${fmt(CONFIG['GUILD_CREATE_COST'])})</i>",
-            markup, auto_delete=True,
-        )
+        markup = kb([[InlineKeyboardButton(f"✦ 🛡️ {sc('open guild dm')} ✦", url=f"https://t.me/{uname}?start=guild")]]) if uname else None
+        await safe_reply(update, context, f"『 🛡️ <b>{sb('GUILD DM')}</b> 』\n<i>Guild manage karne ke liye bot DM open karein.</i>", markup, auto_delete=True)
         return
-
     if sub == "create":
-        raw_name = re.sub(r"\s+", " ", " ".join(args[1:])).strip()
-        if not (2 <= len(raw_name) <= 15):
-            await safe_reply(update, context, "❌ Guild naam 2–15 characters ka hona chahiye. Example: <code>/guild create ShadowClan</code>", auto_delete=True)
+        name = re.sub(r"\s+", " ", " ".join(args[1:])).strip()
+        if not (2 <= len(name) <= 15):
+            await safe_reply(update, context, "❌ Guild naam 2–15 characters ka hona chahiye.", auto_delete=True)
             return
-        if user.get("guildId"):
-            await safe_reply(update, context, "❌ Aap pehle se ek guild me hain. Pehle <code>/guild leave</code> karein.", auto_delete=True)
-            return
-        if await DB.guilds.find_one({"name": re.compile(f"^{re.escape(raw_name)}$", re.IGNORECASE)}):
-            await safe_reply(update, context, "❌ Ye guild naam pehle se taken hai.", auto_delete=True)
-            return
-        charged = await DB.users.find_one_and_update(
-            {"telegramId": user["telegramId"], "guildId": None, "balance": {"$gte": CONFIG["GUILD_CREATE_COST"]}},
-            {"$inc": {"balance": -CONFIG["GUILD_CREATE_COST"]}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not charged:
-            await safe_reply(update, context, f"❌ Guild banane ke liye <code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code> chahiye (Aapka balance: <code>${fmt(user['balance'])}</code>).", auto_delete=True)
-            return
-        try:
-            res = await DB.guilds.insert_one({
-                "name": raw_name, "emoji": "🛡️", "leaderId": user["telegramId"],
-                "viceLeaderIds": [], "ownedTitles": ["GT1"], "guildTitleId": "GT1", "level": 1,
-                "createdAt": datetime.utcnow(),
-            })
-        except Exception:
-            await DB.users.update_one({"telegramId": user["telegramId"]}, {"$inc": {"balance": CONFIG["GUILD_CREATE_COST"]}})
-            await safe_reply(update, context, "❌ Guild create nahi ho saki (duplicate name?). Refunded.", auto_delete=True)
-            return
-        await DB.users.update_one({"telegramId": user["telegramId"]}, {"$set": {"guildId": res.inserted_id}})
-        guild = await DB.find_guild(res.inserted_id)
-        if guild:
-            text, markup = await build_guild_panel_view(guild, user["telegramId"])
+        status, g = await rt().db.create_guild(u["telegram_id"], name)
+        if status == "ok" and g:
+            text, markup = build_guild_panel_view(g, u["telegram_id"])
             await safe_reply(update, context, text, markup, auto_delete=True)
+        else:
+            msgs = {"already_in_guild": "Aap pehle se guild me hain.", "name_taken": "Guild naam taken hai.", "balance": f"Need ${fmt(CONFIG['GUILD_CREATE_COST'])}."}
+            await safe_reply(update, context, f"❌ {msgs.get(status, 'Failed')}", auto_delete=True)
         return
-
     if sub == "invite":
-        guild = await DB.find_guild(user.get("guildId"))
-        if not guild:
+        g = await rt().db.get_guild(u["guild_id"])
+        if not g:
             await safe_reply(update, context, "❌ Aap kisi guild me nahi hain.", auto_delete=True)
             return
-        if user["telegramId"] != str(guild["leaderId"]) and user["telegramId"] not in (guild.get("viceLeaderIds") or []):
-            await safe_reply(update, context, "❌ Sirf Leader ya Vice-Leader invite bhej sakte hain.", auto_delete=True)
-            return
-        count = await DB.users.count_documents({"guildId": guild["_id"], **EXCLUDED_USER_FILTER})
-        if count >= CONFIG["GUILD_MAX_MEMBERS"]:
-            await safe_reply(update, context, f"❌ Guild full hai ({CONFIG['GUILD_MAX_MEMBERS']}/{CONFIG['GUILD_MAX_MEMBERS']}).", auto_delete=True)
+        if u["guild_role"] not in ("leader", "vice"):
+            await safe_reply(update, context, "❌ Sirf Leader ya Vice-Leader invite kar sakte hain.", auto_delete=True)
             return
         reply = update.effective_message.reply_to_message
-        arg = args[1].strip() if len(args) > 1 else ""
-        target: dict[str, Any] | None = None
-        if reply and reply.from_user and not reply.from_user.is_bot:
-            target = await DB.get_user(reply.from_user)
-        elif arg.startswith("@"):
-            target = await DB.find_user_by_username(arg)
-        elif arg.isdigit():
-            target = await DB.find_user_by_id(arg)
-        if not target:
-            await safe_reply(update, context, "Format: <code>/guild invite @username</code> ya <code>/guild invite USER_ID</code> ya reply.", auto_delete=True)
-            return
-        if target["telegramId"] == user["telegramId"]:
-            await safe_reply(update, context, "❌ Khud ko invite nahi kar sakte.", auto_delete=True)
-            return
-        if target.get("guildId"):
-            await safe_reply(update, context, "❌ Ye user pehle se kisi guild me hai.", auto_delete=True)
+        arg = args[1] if len(args) > 1 else ""
+        target = await rt().db.get_user(reply.from_user) if (reply and reply.from_user and not reply.from_user.is_bot) else (await rt().db.find_user_by_username(arg) if arg.startswith("@") else (await rt().db.find_user_by_id(arg) if arg.isdigit() else None))
+        if not target or target["guild_id"] is not None or target["telegram_id"] == u["telegram_id"]:
+            await safe_reply(update, context, "❌ Invalid target ya user already guild me hai.", auto_delete=True)
             return
         inv_id = gen_short_id(byte_len=4)
-        SESSIONS.active_guild_invites[inv_id] = {
-            "id": inv_id, "guildId": str(guild["_id"]), "guildName": guild["name"],
-            "inviterId": user["telegramId"], "targetId": target["telegramId"], "created_at": time.monotonic(),
-        }
-        markup = kb([[btn(f"✦ ✓ {sc('accept')} ✦", f"gld_inv_ok_{inv_id}"), btn(f"✕ {sc('decline')}", f"gld_inv_no_{inv_id}")]])
-        invite_text = (
-            f"『 ✉️ <b>{sb('GUILD INVITE')}</b> 』\n{TOP_DIV}\n"
-            f"▸ <b>{sc('guild')}</b> › {guild.get('emoji') or '🛡️'} <b>{esc(guild['name'])}</b>\n"
-            f"▸ <b>{sc('invited by')}</b> › {esc(user['name'])}\n"
-            f"▸ <b>{sc('slots')}</b> › <code>{count}/{CONFIG['GUILD_MAX_MEMBERS']}</code>\n{MID_DIV}\n"
-            f"<i>{esc(target['name'])} — join karne ke liye Accept dabayein (5m).</i>"
-        )
+        rt().sessions.active_guild_invites[inv_id] = {"id": inv_id, "guildId": g["id"], "targetId": target["telegram_id"], "created_at": time.monotonic()}
         try:
-            await context.bot.send_message(chat_id=int(target["telegramId"]), text=invite_text, parse_mode=ParseMode.HTML, reply_markup=markup)
-        except Exception:
-            await safe_reply(update, context, "⚠️ Target ko DM nahi ja saka — user ko bot start karna hoga.", auto_delete=True)
-            return
-        await safe_reply(update, context, f"✅ Invite bhej diya gaya <b>{esc(target['name'])}</b> ko!", auto_delete=True)
-        return
-
-    if sub == "leave":
-        guild = await DB.find_guild(user.get("guildId"))
-        if not guild:
-            await DB.users.update_one({"telegramId": user["telegramId"]}, {"$set": {"guildId": None}})
-            await safe_reply(update, context, "❌ Aap kisi guild me nahi hain.", auto_delete=True)
-            return
-        members = await DB.get_guild_members(guild["_id"])
-        if str(guild["leaderId"]) == user["telegramId"]:
-            others = [m for m in members if m["telegramId"] != user["telegramId"]]
-            if not others:
-                await DB.guilds.delete_one({"_id": guild["_id"]})
-                await DB.users.update_one({"telegramId": user["telegramId"]}, {"$set": {"guildId": None}})
-                await safe_reply(update, context, "🗑️ Aakhiri member ke jaane par guild disband ho gayi.", auto_delete=True)
-                return
-            next_leader = next((m for m in others if m["telegramId"] in (guild.get("viceLeaderIds") or [])), others[0])
-            await DB.guilds.update_one(
-                {"_id": guild["_id"]},
-                {"$set": {"leaderId": next_leader["telegramId"]}, "$pull": {"viceLeaderIds": next_leader["telegramId"]}},
+            await context.bot.send_message(
+                chat_id=int(target["telegram_id"]),
+                text=f"『 ✉️ <b>{sb('GUILD INVITE')}</b> 』\n▸ <b>{esc(g['name'])}</b> by {esc(u['name'])}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb([[btn("✓ Accept", f"gld_inv_ok_{inv_id}"), btn("✕ Decline", f"gld_inv_no_{inv_id}")]]),
             )
-        await DB.users.update_one({"telegramId": user["telegramId"]}, {"$set": {"guildId": None}})
-        await DB.guilds.update_one({"_id": guild["_id"]}, {"$pull": {"viceLeaderIds": user["telegramId"]}})
-        await safe_reply(update, context, f"🚪 Aapne <b>{esc(guild['name'])}</b> leave kar di.", auto_delete=True)
+            await safe_reply(update, context, f"✅ Invite sent to <b>{esc(target['name'])}</b>!", auto_delete=True)
+        except Exception:
+            await safe_reply(update, context, "⚠️ Target ko DM nahi ja saka.", auto_delete=True)
         return
-
+    if sub == "leave":
+        status, gname = await rt().db.leave_guild(u["telegram_id"])
+        await safe_reply(update, context, f"🗑️ <b>{esc(gname)}</b> disbanded." if status == "disbanded" else (f"🚪 Left <b>{esc(gname)}</b>." if status == "left" else "❌ Not in a guild."), auto_delete=True)
+        return
     if sub == "disband":
-        guild = await DB.find_guild(user.get("guildId"))
-        if not guild or str(guild["leaderId"]) != user["telegramId"]:
-            await safe_reply(update, context, "❌ Sirf Guild Leader hi guild disband kar sakta hai.", auto_delete=True)
-            return
-        await DB.users.update_many({"guildId": guild["_id"]}, {"$set": {"guildId": None}})
-        await DB.guilds.delete_one({"_id": guild["_id"]})
-        await safe_reply(update, context, f"🗑️ Guild <b>{esc(guild['name'])}</b> disband ho gayi.", auto_delete=True)
+        status, gname = await rt().db.disband_guild(u["telegram_id"])
+        await safe_reply(update, context, f"🗑️ <b>{esc(gname)}</b> disbanded." if status == "ok" else "❌ Sirf Leader disband kar sakta hai.", auto_delete=True)
         return
-
-    guild = await DB.find_guild(user.get("guildId"))
-    if not guild:
-        await safe_reply(
-            update, context,
-            f"『 🛡️ <b>{sb('GUILD SYSTEM')}</b> 』\n{TOP_DIV}\n<i>Aap abhi kisi guild me nahi hain.</i>\n"
-            f"▸ <b>{sc('create')}</b> › <code>/guild create Name</code> <i>(${fmt(CONFIG['GUILD_CREATE_COST'])})</i>\n"
-            f"▸ <b>{sc('max members')}</b> › <code>{CONFIG['GUILD_MAX_MEMBERS']}</code>",
-            auto_delete=True,
-        )
+    g = await rt().db.get_guild(u["guild_id"])
+    if not g:
+        await safe_reply(update, context, f"『 🛡️ <b>{sb('GUILD')}</b> 』\nCreate: <code>/guild create Name</code> (<code>${fmt(CONFIG['GUILD_CREATE_COST'])}</code>)", auto_delete=True)
         return
-    text, markup = await build_guild_panel_view(guild, user["telegramId"])
+    text, markup = build_guild_panel_view(g, u["telegram_id"])
     await safe_reply(update, context, text, markup, auto_delete=True)
 
 
+async def cmd_coming_soon(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user and not is_anonymous_group_actor(update.effective_user):
+        await rt().db.get_user(update.effective_user)
+    await safe_reply(update, context, f"『 ⏳ <b>{sb('COMING SOON')}</b> 』\n{TOP_DIV}\n<i>Card Auction &amp; Trade Market jald open honge.</i>", kb([[btn(f"✦ 🛍️ {sc('store')} ✦", "act_store"), btn(f"✦ 👤 {sc('profile')} ✦", "act_rank")]]), auto_delete=True)
+
+
 async def cmd_gift(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner-only /gift command to grant unlimited balance (0% tax)."""
-    if not update.effective_user or not SETTINGS.is_owner(update.effective_user.id):
+    if not update.effective_user or not rt().settings.is_owner(update.effective_user.id):
         return
     args = context.args or []
     reply = update.effective_message.reply_to_message
     target: dict[str, Any] | None = None
-    raw_amount = ""
-
-    if reply and reply.from_user:
-        if reply.from_user.is_bot or str(reply.from_user.id) == ANON_GROUP_ID:
-            await safe_reply(update, context, "❌ Bot ya anonymous group ko gift nahi kar sakte.", auto_delete=True)
-            return
-        target = await DB.get_user(reply.from_user)
-        raw_amount = args[0] if args else ""
+    raw_amt = ""
+    if reply and reply.from_user and not reply.from_user.is_bot and str(reply.from_user.id) != ANON_GROUP_ID:
+        target, raw_amt = await rt().db.get_user(reply.from_user), (args[0] if args else "")
     elif len(args) >= 2 and args[0].startswith("@"):
-        target = await DB.find_user_by_username(args[0])
-        raw_amount = args[1]
-    elif len(args) >= 2 and args[0].isdigit():
-        if args[0] == ANON_GROUP_ID:
-            await safe_reply(update, context, "❌ Anonymous group ID ko gift nahi kar sakte.", auto_delete=True)
-            return
-        target = await DB.find_user_by_id(args[0])
-        raw_amount = args[1]
-    else:
-        await safe_reply(
-            update, context,
-            f"『 ✦ 🎁 <b>{sb('OWNER GIFT')}</b> ✦ 』\n{TOP_DIV}\n"
-            f"▸ {sc('reply')}: <code>/gift 50000</code>\n"
-            f"▸ {sc('user')}: <code>/gift @username 50000</code>\n"
-            f"▸ {sc('id')}: <code>/gift 123456789 50000</code>",
-            auto_delete=True,
-        )
+        target, raw_amt = await rt().db.find_user_by_username(args[0]), args[1]
+    elif len(args) >= 2 and args[0].isdigit() and args[0] != ANON_GROUP_ID:
+        target, raw_amt = await rt().db.find_user_by_id(args[0]), args[1]
+    amount = is_valid_int_amount(raw_amt)
+    if not target or amount is None or amount <= 0:
+        await safe_reply(update, context, "Usage: <code>/gift @user|ID|reply amount</code>", auto_delete=True)
         return
-
-    if not target:
-        await safe_reply(update, context, "❌ Ye user bot me registered nahi hai.", auto_delete=True)
+    updated = await rt().db.grant_gift(target["telegram_id"], amount)
+    if not updated:
+        await safe_reply(update, context, "❌ User not found.", auto_delete=True)
         return
-    amount = is_valid_int_amount(raw_amount)
-    if amount is None or amount <= 0:
-        await safe_reply(update, context, "❌ Valid positive amount likhein.", auto_delete=True)
-        return
-    updated = await DB.users.find_one_and_update(
-        {"telegramId": target["telegramId"]},
-        {"$inc": {"balance": amount}},
-        return_document=ReturnDocument.AFTER,
-    )
-    ts = get_timestamp_ist()
     try:
-        await context.bot.send_message(
-            chat_id=int(updated["telegramId"]),
-            text=(
-                f"『 ✦ 🎁 <b>{sb('GIFT RECEIVED')}</b> ✦ 』\n{TOP_DIV}\n"
-                f"▸ <b>{sc('amount')}</b> › <b>+${fmt(amount)}</b> · <i>Free (0%)</i>\n"
-                f"▸ <b>{sc('new bal')}</b> › <b>${fmt(updated['balance'])}</b>\n{MID_DIV}\n<i>{ts} · Aniverse Arena</i>"
-            ),
-            parse_mode=ParseMode.HTML,
-        )
+        await context.bot.send_message(chat_id=int(updated["telegram_id"]), text=f"🎀 <b>Gift Received:</b> <code>+${fmt(amount)}</code>\nNew balance: <code>${fmt(updated['balance'])}</code>", parse_mode=ParseMode.HTML)
     except Exception:
         pass
+    await safe_reply(update, context, f"✅ Sent <code>+${fmt(amount)}</code> to <b>{esc(updated['name'])}</b> (Bal: <code>${fmt(updated['balance'])}</code>)", auto_delete=True)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only live SQLite 3 database & economy diagnostics."""
+    if not update.effective_user or not rt().settings.is_owner(update.effective_user.id):
+        return
+    st = await rt().db.get_admin_stats()
+    kb_size = st["db_bytes"] / 1024.0
+    sess = rt().sessions
     await safe_reply(
         update, context,
-        f"『 ✦ 🎁 <b>{sb('GIFT SENT')}</b> ✦ 』\n{TOP_DIV}\n"
-        f"▸ <b>{sc('recipient')}</b> › <b>{esc(trim_name(updated['name'], 16))}</b> <code>(#{updated['telegramId']})</code>\n"
-        f"▸ <b>{sc('amount')}</b> › <b>+${fmt(amount)}</b> · <i>Free (0%)</i>\n"
-        f"▸ <b>{sc('new bal')}</b> › <b>${fmt(updated['balance'])}</b>\n{MID_DIV}\n<i>{ts} · Aniverse Arena</i>",
+        f"『 📊 <b>{sb('SQLITE STATS')}</b> 』\n{TOP_DIV}\n"
+        f"▸ Engine › <code>SQLite {sqlite3.sqlite_version} (WAL)</code>\n"
+        f"▸ DB Size › <code>{kb_size:.1f} KB</code>\n"
+        f"▸ Players › <code>{st['users']:,}</code> · Guilds › <code>{st['guilds']:,}</code>\n"
+        f"▸ Ledger Rows › <code>{st['txns']:,}</code>\n"
+        f"▸ Economy Supply › <code>${fmt(st['total_balance'])}</code>\n"
+        f"▸ Global Vault › <code>${fmt(st['vault'])}</code>\n"
+        f"▸ Active Sessions › Mines <code>{len(sess.active_mines)}</code> · Duels <code>{len(sess.active_attacks)}</code> · Quiz <code>{len(sess.active_quizzes)}</code>",
         auto_delete=True,
     )
 
 
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only hot online SQLite backup sent directly to Telegram DM."""
+    if not update.effective_user or not rt().settings.is_owner(update.effective_user.id):
+        return
+    with tempfile.NamedTemporaryFile(prefix="aniverse_backup_", suffix=".db", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        await rt().db.backup_to(tmp_path)
+        with tmp_path.open("rb") as fh:
+            await context.bot.send_document(
+                chat_id=update.effective_user.id,
+                document=fh,
+                filename=f"aniverse_arena_{get_today_ist()}.db",
+                caption=f"✅ Hot SQLite 3 backup ({get_timestamp_ist()})",
+            )
+        if update.effective_chat.type != ChatType.PRIVATE:
+            await safe_reply(update, context, "✅ Hot SQLite backup DM me bhej diya gaya.", auto_delete=True)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 async def handle_group_text_xp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Award +10 XP and count daily/weekly messages on group chat activity."""
-    msg = update.effective_message
-    user = update.effective_user
-    chat = update.effective_chat
-    if not msg or not user or not chat or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+    msg, u, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not msg or not u or not chat or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
-    if not msg.text or msg.text.startswith("/") or is_anonymous_group_actor(user):
+    if not msg.text or msg.text.startswith("/") or is_anonymous_group_actor(u):
         return
-    uid = str(user.id)
-    if not SESSIONS.xp_limiter.allow(uid):
+    if not rt().sessions.xp_limiter.allow(str(u.id)):
         return
-    today = get_today_ist()
-    this_week = get_week_key_ist()
-    await DB.get_user(user)
-    await DB.users.update_one(
-        {"telegramId": uid, "daily.date": today, "weekly.weekKey": this_week},
-        {"$inc": {"daily.msgs": 1, "weekly.msgs": 1, "xp": CONFIG["XP"]["MSG"]}},
-    )
+    await rt().db.record_msg_xp(u)
 
 
 # ============================================================================
-# 9. CALLBACK QUERY ROUTER
+# 9. CALLBACK QUERY HANDLER (ALL INLINE BUTTONS)
 # ============================================================================
+
+async def _resolve_duel_roll(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    duel: dict[str, Any],
+    tid: str,
+) -> None:
+    """Process one player's dice roll inside an active 5-round PvP duel."""
+    query = update.callback_query
+    if duel["status"] != "playing":
+        await safe_answer(query, "⚠️ Ye duel khatam ho chuka hai.", show_alert=True)
+        return
+    expected_id = duel["p1Id"] if duel["turn"] == 1 else duel["p2Id"]
+    if tid != expected_id:
+        expected_name = duel["p1Name"] if duel["turn"] == 1 else duel["p2Name"]
+        await safe_answer(query, f"⏳ Abhi {trim_name(expected_name, 14)} ka turn hai!", show_alert=True)
+        return
+    if duel.get("rolling"):
+        await safe_answer(query, "🎲 Dice roll ho raha hai...", show_alert=True)
+        return
+
+    duel["rolling"] = True
+    duel["last_action_at"] = time.monotonic()
+    await safe_answer(query, "🎲 Rolling...")
+
+    roll_kb = kb([[btn(f"🎲 {sc('roll dice')}", f"atk_roll_{duel['id']}")]])
+    try:
+        dice_msg = await context.bot.send_dice(chat_id=duel["chatId"])
+        val = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
+        await asyncio.sleep(2.6)
+
+        if duel["status"] != "playing":
+            return
+
+        if duel["turn"] == 1:
+            duel["p1Roll"] = val
+            duel["turn"] = 2
+            duel["last_action_at"] = time.monotonic()
+            board_txt = build_attack_board(duel)
+            await with_retry(
+                lambda: context.bot.edit_message_text(
+                    chat_id=duel["chatId"],
+                    message_id=duel["msgId"],
+                    text=board_txt,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=roll_kb,
+                ),
+                retries=1,
+            )
+            return
+
+        p1_r = int(duel["p1Roll"] or 1)
+        p2_r = int(val)
+        cur_round = int(duel["round"])
+        if p1_r > p2_r:
+            duel["p1Score"] += 1
+            duel["history"].append(f"<code>R{cur_round}</code> · <b>{p1_r}</b> vs {p2_r} → <b>{esc(trim_name(duel['p1Name'], 8))}</b>")
+        elif p2_r > p1_r:
+            duel["p2Score"] += 1
+            duel["history"].append(f"<code>R{cur_round}</code> · {p1_r} vs <b>{p2_r}</b> → <b>{esc(trim_name(duel['p2Name'], 8))}</b>")
+        else:
+            duel["history"].append(f"<code>R{cur_round}</code> · {p1_r} vs {p2_r} → <i>Tie</i>")
+
+        duel["p1Roll"] = None
+        duel["last_action_at"] = time.monotonic()
+
+        # Win condition: after Round 5, whoever leads wins; ties enter Overtime!
+        if cur_round >= 5 and duel["p1Score"] != duel["p2Score"]:
+            duel["status"] = "finished"
+            rt().sessions.active_attacks.pop(duel["id"], None)
+            p1_won = duel["p1Score"] > duel["p2Score"]
+            w_id = duel["p1Id"] if p1_won else duel["p2Id"]
+            l_id = duel["p2Id"] if p1_won else duel["p1Id"]
+            w_name = duel["p1Name"] if p1_won else duel["p2Name"]
+            l_name = duel["p2Name"] if p1_won else duel["p1Name"]
+            w_refund = int(duel["p1Stake"] if p1_won else duel["p2Stake"])
+            stolen = int(duel["p2Stake"] if p1_won else duel["p1Stake"])
+
+            w_doc, l_doc = await rt().db.settle_attack_duel(w_id, l_id, w_refund, stolen)
+            hist_txt = "\n".join(duel["history"][-8:])
+            end_txt = (
+                f"『 🏆 <b>{sb('DUEL VICTORY')}</b> 』\n{TOP_DIV}\n"
+                f"<b>{esc(trim_name(duel['p1Name'], 11))}</b> <code>[{duel['p1Score']}]</code> ━━ <code>[{duel['p2Score']}]</code> <b>{esc(trim_name(duel['p2Name'], 11))}</b>\n"
+                f"<blockquote>{hist_txt}</blockquote>\n{MID_DIV}\n"
+                f"👑 Winner: <b>{esc(trim_name(w_name, 14))}</b> (<code>+${fmt(stolen)}</code> · Bal <code>${fmt(w_doc['balance'])}</code>)\n"
+                f"💀 Defeated: <b>{esc(trim_name(l_name, 14))}</b> (<code>-${fmt(stolen)}</code> · Bal <code>${fmt(l_doc['balance'])}</code>)"
+            )
+            await with_retry(
+                lambda: context.bot.edit_message_text(
+                    chat_id=duel["chatId"],
+                    message_id=duel["msgId"],
+                    text=end_txt,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb([[btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")]]),
+                ),
+                retries=1,
+            )
+            return
+
+        duel["round"] = cur_round + 1
+        duel["turn"] = 1
+        board_txt = build_attack_board(duel)
+        await with_retry(
+            lambda: context.bot.edit_message_text(
+                chat_id=duel["chatId"],
+                message_id=duel["msgId"],
+                text=board_txt,
+                parse_mode=ParseMode.HTML,
+                reply_markup=roll_kb,
+            ),
+            retries=1,
+        )
+    except Exception as exc:
+        rt().log.exception("Duel roll error: %s", exc)
+    finally:
+        duel["rolling"] = False
+
+
+async def _handle_guild_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    data: str,
+    tid: str,
+) -> bool:
+    """Handle all ``gld_*`` inline callbacks. Returns True if matched."""
+    query = update.callback_query
+    if data == "gld_noop":
+        await safe_answer(query)
+        return True
+
+    m = re.fullmatch(r"gld_inv_(ok|no)_([A-Za-z0-9]+)", data)
+    if m:
+        action, inv_id = m.group(1), m.group(2)
+        rt().sessions.cleanup_invites()
+        inv = rt().sessions.active_guild_invites.get(inv_id)
+        if not inv:
+            await safe_edit(update, context, f"『 ⌛ <b>{sb('INVITE EXPIRED')}</b> 』\n<i>Ye guild invite expire ho chuka hai.</i>", toast="Expired")
+            return True
+        if inv["targetId"] != tid:
+            await safe_answer(query, "⚠️ Ye invite aapke liye nahi hai.", show_alert=True)
+            return True
+        rt().sessions.active_guild_invites.pop(inv_id, None)
+        if action == "no":
+            await safe_edit(update, context, f"『 ✕ <b>{sb('INVITE DECLINED')}</b> 』\n<i>Aapne guild invite decline kar diya.</i>", toast="Declined")
+            return True
+        status, g = await rt().db.join_guild(int(inv["guildId"]), tid)
+        if status == "ok" and g:
+            text, markup = build_guild_panel_view(g, tid)
+            await safe_edit(update, context, text, markup, toast="Joined guild!")
+        else:
+            msgs = {
+                "missing": "Guild ab exist nahi karti.",
+                "already_in_guild": "Aap pehle se ek guild me hain.",
+                "full": f"Guild full hai ({CONFIG['GUILD_MAX_MEMBERS']}/{CONFIG['GUILD_MAX_MEMBERS']}).",
+            }
+            await safe_edit(update, context, f"❌ {msgs.get(status, 'Join failed.')}", toast="Failed")
+        return True
+
+    m = re.fullmatch(r"gld_panel_(\d+)", data)
+    if m:
+        g = await rt().db.get_guild(int(m.group(1)))
+        if not g:
+            await safe_edit(update, context, "❌ Guild not found.", toast="Not found")
+            return True
+        if not any(mem["telegram_id"] == tid for mem in g["members"]):
+            await safe_answer(query, "⚠️ Aap is guild ke member nahi hain.", show_alert=True)
+            return True
+        text, markup = build_guild_panel_view(g, tid)
+        await safe_edit(update, context, text, markup)
+        return True
+
+    m = re.fullmatch(r"gld_titles_(\d+)", data)
+    if m:
+        g = await rt().db.get_guild(int(m.group(1)))
+        if not g:
+            await safe_edit(update, context, "❌ Guild not found.", toast="Not found")
+            return True
+        if not any(mem["telegram_id"] == tid for mem in g["members"]):
+            await safe_answer(query, "⚠️ Aap is guild ke member nahi hain.", show_alert=True)
+            return True
+        text, markup = build_guild_titles_view(g, tid)
+        await safe_edit(update, context, text, markup)
+        return True
+
+    m = re.fullmatch(r"gld_(buytitle|settitle)_(\d+)_(GT[1-4])", data)
+    if m:
+        op, gid_s, title_id = m.group(1), m.group(2), m.group(3)
+        gid = int(gid_s)
+        title_obj = find_guild_title(title_id)
+        if op == "buytitle":
+            status, g = await rt().db.buy_guild_title(tid, gid, title_obj)
+            if status == "ok" and g:
+                text, markup = build_guild_titles_view(g, tid)
+                await safe_edit(update, context, text, markup, toast=f"Unlocked {title_obj['name']}!")
+            elif status == "owned" and g:
+                text, markup = build_guild_titles_view(g, tid)
+                await safe_edit(update, context, text, markup, toast="Already owned")
+            elif status == "balance":
+                await safe_answer(query, f"❌ Need ${fmt(title_obj['price'])}!", show_alert=True)
+            else:
+                await safe_answer(query, "⚠️ Sirf Guild Leader buy kar sakta hai.", show_alert=True)
+        else:
+            status, g = await rt().db.set_guild_title(tid, gid, title_id)
+            if status == "ok" and g:
+                text, markup = build_guild_titles_view(g, tid)
+                await safe_edit(update, context, text, markup, toast=f"Equipped {title_obj['name']}!")
+            elif status == "locked":
+                await safe_answer(query, "🔒 Pehle is title ko unlock karein.", show_alert=True)
+            else:
+                await safe_answer(query, "⚠️ Sirf Guild Leader equip kar sakta hai.", show_alert=True)
+        return True
+
+    m = re.fullmatch(r"gld_roles_(\d+)_(\d+)", data)
+    if m:
+        gid, page = int(m.group(1)), int(m.group(2))
+        g = await rt().db.get_guild(gid)
+        if not g:
+            await safe_edit(update, context, "❌ Guild not found.", toast="Not found")
+            return True
+        if g["leader_id"] != tid:
+            await safe_answer(query, "⚠️ Sirf Guild Leader roles manage kar sakta hai.", show_alert=True)
+            return True
+        text, markup = build_guild_roles_view(g, page)
+        await safe_edit(update, context, text, markup)
+        return True
+
+    m = re.fullmatch(r"gld_vice_(\d+)_(\d+)_(\d+)", data)
+    if m:
+        gid, target_id, page = int(m.group(1)), m.group(2), int(m.group(3))
+        status, g = await rt().db.toggle_vice(tid, gid, target_id)
+        if status in ("vice", "member") and g:
+            text, markup = build_guild_roles_view(g, page)
+            await safe_edit(update, context, text, markup, toast=f"Role → {status}")
+        else:
+            await safe_answer(query, "⚠️ Action allowed nahi hai.", show_alert=True)
+        return True
+
+    m = re.fullmatch(r"gld_lead_(\d+)_(\d+)", data)
+    if m:
+        gid, target_id = int(m.group(1)), m.group(2)
+        status, g = await rt().db.transfer_leader(tid, gid, target_id)
+        if status == "ok" and g:
+            text, markup = build_guild_panel_view(g, tid)
+            await safe_edit(update, context, text, markup, toast="Leadership transferred!")
+        else:
+            await safe_answer(query, "⚠️ Transfer failed.", show_alert=True)
+        return True
+
+    m = re.fullmatch(r"gld_kick_(\d+)_(\d+)_(\d+)", data)
+    if m:
+        gid, target_id, page = int(m.group(1)), m.group(2), int(m.group(3))
+        status, g = await rt().db.kick_member(tid, gid, target_id)
+        if status == "ok" and g:
+            text, markup = build_guild_roles_view(g, page)
+            await safe_edit(update, context, text, markup, toast="Member removed")
+        else:
+            await safe_answer(query, "⚠️ Kick failed.", show_alert=True)
+        return True
+
+    m = re.fullmatch(r"gld_leave_(\d+)", data)
+    if m:
+        gid = int(m.group(1))
+        g = await rt().db.get_guild(gid)
+        if not g or not any(mem["telegram_id"] == tid for mem in g["members"]):
+            await safe_answer(query, "⚠️ Aap is guild me nahi hain.", show_alert=True)
+            return True
+        status, gname = await rt().db.leave_guild(tid)
+        if status == "disbanded":
+            await safe_edit(update, context, f"🗑️ <b>{esc(gname)}</b> disbanded.", toast="Disbanded")
+        elif status == "left":
+            await safe_edit(update, context, f"🚪 Aapne <b>{esc(gname)}</b> leave kar diya.", toast="Left guild")
+        else:
+            await safe_answer(query, "❌ Leave failed.", show_alert=True)
+        return True
+
+    m = re.fullmatch(r"gld_disband_(\d+)", data)
+    if m:
+        gid = int(m.group(1))
+        status, gname = await rt().db.disband_guild(tid, gid)
+        if status == "ok":
+            await safe_edit(update, context, f"🗑️ <b>{esc(gname)}</b> disbanded successfully.", toast="Disbanded")
+        elif status == "forbidden":
+            await safe_answer(query, "⚠️ Sirf Guild Leader disband kar sakta hai.", show_alert=True)
+        else:
+            await safe_edit(update, context, "❌ Guild not found.", toast="Not found")
+        return True
+
+    return False
+
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Dispatch all inline button callbacks to their dedicated async handlers."""
+    """Unified inline callback router covering dashboards, games, store, transfers, and guilds."""
     query = update.callback_query
-    if query is None or query.data is None:
+    user = update.effective_user
+    if query is None or user is None or not query.data:
         return
     data = query.data
-    tg_user = update.effective_user
-    if tg_user is None:
+    tid = str(user.id)
+
+    if is_anonymous_group_actor(user):
+        await safe_answer(query, "⚠️ Anonymous admin mode me buttons allowed nahi hain.", show_alert=True)
         return
 
-    # --- Dashboard / Profile / Leaderboard / Guide / Checkin ---
-    if m := re.fullmatch(r"ref_start_(\d+)", data):
-        if str(tg_user.id) != m.group(1):
-            await safe_answer(query, "Apna khud ka /start open karein!", show_alert=True)
-            return
-        user = await DB.get_user(tg_user)
-        text, markup = await build_start_view(user, context.bot.username)
+    # Ensure player exists in SQLite before running stateful callbacks
+    u = await rt().db.get_user(user)
+
+    # --- Dashboard & Navigation ---
+    m = re.fullmatch(r"ref_start_(\d+)", data)
+    if m:
+        text, markup = await build_start_view(u, context.bot.username)
         await safe_edit(update, context, text, markup)
         return
 
     if data == "act_rank":
-        if is_anonymous_group_actor(tg_user):
-            await safe_answer(query, "Anonymous group profile supported nahi hai.", show_alert=True)
-            return
-        user = await DB.get_user(tg_user)
-        await safe_answer(query)
-        await send_rank_card(update, context, user)
-        return
-
-    if m := re.fullmatch(r"ref_rank_(\d+)", data):
-        user = await DB.find_user_by_id(m.group(1))
-        if not user:
-            await safe_answer(query, "User not found.", show_alert=True)
-            return
-        text, markup = await build_rank_view(user)
+        text, markup = await build_rank_view(tid)
         await safe_edit(update, context, text, markup)
         return
 
-    if m := re.fullmatch(r"rank_cards_(\d+)", data):
-        user = await DB.users.find_one({"telegramId": m.group(1)})
-        if not user:
-            await safe_answer(query, "User not found.", show_alert=True)
-            return
-        listed = await DB.trades.count_documents({"sellerId": m.group(1)})
-        SESSIONS.auto_delete.touch_query(context.application, update)
-        await safe_answer(query)
-        counts: dict[str, int] = {}
-        for cid in user.get("cards") or []:
-            counts[cid] = counts.get(cid, 0) + 1
-        lines: list[str] = []
-        for cid, qty in counts.items():
-            card = find_card(cid)
-            q_tag = f" <b>x{qty}</b>" if qty > 1 else ""
-            if card:
-                lines.append(f"{card['emoji']} <b>{esc(card['name'])}</b> (<code>{card['id']}</code>){q_tag}\n   <i>{esc(card['anime'])} · ⭐ {card['rarity']}</i>")
-            else:
-                lines.append(f"🃏 <code>{esc(cid)}</code>{q_tag}")
-        card_body = "\n".join(lines) if lines else "<i>Abhi koi card own nahi kiya hai. /auction &amp; /trade jald aa rahe hain!</i>"
-        trade_note = f"\n🛒 <i>In Trade Market: {listed} listed</i>\n" if listed else "\n"
-        await safe_reply(
-            update, context,
-            f"🃏 <b>{esc(sb((user.get('name') or 'PLAYER').upper()))} — {sc('cards')} ({len(user.get('cards') or [])})</b>\n"
-            f"{MID_DIV}\n{card_body}{trade_note}{MID_DIV}\n<i>Trade Market:</i> <b>{sc('coming soon')}</b>",
-            auto_delete=True, reply_to_msg=False,
+    m = re.fullmatch(r"ref_rank_(\d+)", data)
+    if m:
+        target_id = m.group(1)
+        text, markup = await build_rank_view(target_id)
+        await safe_edit(update, context, text, markup)
+        return
+
+    m = re.fullmatch(r"rank_cards_(\d+)", data)
+    if m:
+        target_id = m.group(1)
+        snap = await rt().db.get_rank_snapshot(target_id)
+        card_ids = snap.get("cards", [])
+        if not card_ids:
+            body = "<i>Abhi koi anime card owned nahi hai.</i>"
+        else:
+            lines = []
+            for cid in card_ids:
+                c = find_card(cid)
+                if c:
+                    lines.append(f"{c['emoji']} <b>{esc(c['name'])}</b> <i>({esc(c['anime'])})</i> · <code>{c['rarity']}</code>")
+            body = "\n".join(lines) or "<i>Abhi koi anime card owned nahi hai.</i>"
+        text = (
+            f"『 🃏 <b>{sb('ANIME CARDS')}</b> 』\n{TOP_DIV}\n"
+            f"<i>{esc(trim_name(snap['name'], 16))} · {len(card_ids)} owned</i>\n{MID_DIV}\n{body}"
         )
+        await safe_edit(update, context, text, kb([[btn(f"‹ {sc('back to profile')}", f"ref_rank_{target_id}")]]))
+        return
+
+    if data == "act_bal":
+        text, markup = await build_wallet_view(tid)
+        await safe_edit(update, context, text, markup)
+        return
+
+    if data == "act_history":
+        text, markup = await build_history_view(tid, u["name"])
+        await safe_edit(update, context, text, markup)
         return
 
     if data == "act_lb":
-        if not is_anonymous_group_actor(tg_user):
-            await DB.get_user(tg_user)
-        SESSIONS.auto_delete.touch_query(context.application, update)
-        await safe_answer(query)
-        text, markup = await build_leaderboard_view(1, tg_user.id)
-        await safe_reply(update, context, text, markup, auto_delete=True, reply_to_msg=False)
+        text, markup = await build_leaderboard_view(1, tid)
+        await safe_edit(update, context, text, markup)
         return
 
-    if data == "ref_lb" or re.fullmatch(r"lb_p_([123])", data):
-        page = 1 if data == "ref_lb" else int(data.rsplit("_", 1)[1])
-        if not is_anonymous_group_actor(tg_user):
-            await DB.get_user(tg_user)
-        text, markup = await build_leaderboard_view(page, tg_user.id)
-        await safe_edit(update, context, text, markup, f"Page {page}/3 · Live")
+    m = re.fullmatch(r"lb_p_([123])", data)
+    if m:
+        text, markup = await build_leaderboard_view(int(m.group(1)), tid)
+        await safe_edit(update, context, text, markup)
         return
 
     if data == "act_checkin":
-        if is_anonymous_group_actor(tg_user):
-            await safe_answer(query, "Anonymous group supported nahi hai.")
-            return
-        SESSIONS.auto_delete.touch_query(context.application, update)
-        ok, text, markup, next_in = await handle_checkin_logic(tg_user)
-        await safe_answer(query, f"✅ +${fmt(CONFIG['CHECKIN_REWARD'])} & +{CONFIG['XP']['CHECKIN']} XP added!" if ok else f"⏳ Already claimed! Next in {next_in}", show_alert=True)
-        if ok:
-            await safe_reply(update, context, text, markup, auto_delete=True, reply_to_msg=False)
+        ok, text, markup, next_in = await _do_checkin(user)
+        await safe_edit(update, context, text, markup, toast="🎁 Check-in claimed!" if ok else f"Next in {next_in}")
         return
 
     if data == "act_guide":
-        SESSIONS.auto_delete.touch_query(context.application, update)
-        await safe_answer(query)
         text, markup = build_guide_view(1)
-        await safe_reply(update, context, text, markup, auto_delete=True, reply_to_msg=False)
+        await safe_edit(update, context, text, markup)
         return
 
-    if m := re.fullmatch(r"gd_p_([1234])", data):
-        page = int(m.group(1))
-        text, markup = build_guide_view(page)
-        await safe_edit(update, context, text, markup, f"Guide · Page {page}/4")
+    m = re.fullmatch(r"gd_p_([1234])", data)
+    if m:
+        text, markup = build_guide_view(int(m.group(1)))
+        await safe_edit(update, context, text, markup)
         return
 
-    # --- Coming Soon (Auction / Trade) ---
-    if data in ("act_auction", "ref_auction", "act_trade", "ref_trade"):
-        is_trade = "trade" in data
-        title = f"🛒 <b>{sb('TRADE MARKET')}</b>" if is_trade else f"🏛️ <b>{sb('CARD AUCTION')}</b>"
-        desc = "Player-to-player card trading abhi under construction hai." if is_trade else "Live anime card auctions & bidding abhi under construction hain."
-        text, markup = build_coming_soon_view(title, desc)
-        if data.startswith("ref_"):
-            await safe_edit(update, context, text, markup, "⏳ Coming Soon")
-        else:
-            SESSIONS.auto_delete.touch_query(context.application, update)
-            await safe_answer(query, "⏳ Coming Soon!")
-            await safe_reply(update, context, text, markup, auto_delete=True, reply_to_msg=False)
-        return
-
-    if re.fullmatch(r"trd_buy_T\d+", data):
-        SESSIONS.auto_delete.touch_query(context.application, update)
-        await safe_answer(query, "⏳ Trade Market Coming Soon!", show_alert=True)
-        return
-
-    # --- Games: Jackpot, Quiz, Mines (/bid), Attack ---
-    if m := re.fullmatch(r"jp_again_(\d+)", data):
-        if str(tg_user.id) != m.group(1):
-            await safe_answer(query, "Apna khud ka /jackpot start karein!", show_alert=True)
-            return
-        await run_jackpot_spin(update, context)
+    # --- Quick Game Open Hints ---
+    if data == "act_open_bid":
+        await safe_answer(query, "💣 Chat me type karein: /bid 1000 easy", show_alert=True)
         return
 
     if data == "act_open_quiz":
-        if is_anonymous_group_actor(tg_user):
-            await safe_answer(query, "Anonymous group supported nahi hai.")
-            return
-        user = await DB.get_user(tg_user)
-        await safe_answer(query)
-        await safe_reply(update, context, build_quiz_syntax_text(user), reply_to_msg=False)
-        return
-
-    if m := re.fullmatch(r"qz_ans_([A-Za-z0-9]+)_(\d)", data):
-        await _cb_quiz_answer(update, context, m.group(1), int(m.group(2)))
-        return
-
-    if data == "act_open_bid":
-        if is_anonymous_group_actor(tg_user):
-            await safe_answer(query, "Anonymous group supported nahi hai.")
-            return
-        user = await DB.get_user(tg_user)
-        await safe_answer(query)
-        await safe_reply(update, context, build_bid_usage_text(user), reply_to_msg=False)
-        return
-
-    if m := re.fullmatch(r"bid_c_([A-Za-z0-9]+)_(\d)", data):
-        await _cb_bid_cell(update, context, m.group(1), int(m.group(2)))
-        return
-
-    if m := re.fullmatch(r"bid_out_([A-Za-z0-9]+)", data):
-        await _cb_bid_cashout(update, context, m.group(1))
-        return
-
-    if m := re.fullmatch(r"atk_dec_([A-Za-z0-9]+)", data):
-        await _cb_attack_decline(update, context, m.group(1))
-        return
-
-    if m := re.fullmatch(r"atk_acc_([A-Za-z0-9]+)", data):
-        await _cb_attack_accept(update, context, m.group(1))
-        return
-
-    if m := re.fullmatch(r"atk_roll_([A-Za-z0-9]+)", data):
-        await _cb_attack_roll(update, context, m.group(1))
-        return
-
-    # --- Transfer ---
-    if m := re.fullmatch(r"txn_no_(TX[A-Z0-9]+)", data):
-        await _cb_transfer_cancel(update, context, m.group(1))
-        return
-
-    if m := re.fullmatch(r"txn_ok_(TX[A-Z0-9]+)", data):
-        await _cb_transfer_confirm(update, context, m.group(1))
+        await safe_answer(query, "🧠 Chat me type karein: /quiz easy 1000", show_alert=True)
         return
 
     # --- Store ---
     if data in ("act_store", "st_home"):
-        if is_anonymous_group_actor(tg_user):
-            await safe_answer(query, "Anonymous group supported nahi hai.")
+        text, markup = build_store_main_view(u)
+        await safe_edit(update, context, text, markup)
+        return
+
+    m = re.fullmatch(r"st_cat_(titles|artifacts|auras|passes)", data)
+    if m:
+        text, markup = build_store_cat_view(m.group(1), u)
+        await safe_edit(update, context, text, markup)
+        return
+
+    m = re.fullmatch(r"st_itm_(titles|artifacts|auras|passes)_([A-Z]\d+)", data)
+    if m:
+        text, markup = build_store_item_view(m.group(1), m.group(2), u)
+        await safe_edit(update, context, text, markup)
+        return
+
+    m = re.fullmatch(r"st_eq_(T\d+)", data)
+    if m:
+        updated = await rt().db.equip_title(tid, m.group(1))
+        if updated:
+            text, markup = build_store_item_view("titles", m.group(1), updated)
+            await safe_edit(update, context, text, markup, toast="⚡ Title equipped!")
+        else:
+            await safe_answer(query, "🔒 Ye title abhi owned nahi hai.", show_alert=True)
+        return
+
+    m = re.fullmatch(r"st_buy_(titles|artifacts|auras|passes)_([A-Z]\d+)", data)
+    if m:
+        cat_key, item_id = m.group(1), m.group(2)
+        item = find_store_item(cat_key, item_id)
+        if not item:
+            await safe_answer(query, "❌ Item not found.", show_alert=True)
             return
-        user = await DB.get_user(tg_user)
-        text, markup = build_store_main_view(user)
-        if data == "act_store":
-            SESSIONS.auto_delete.touch_query(context.application, update)
+        status, updated = await rt().db.buy_store_item(tid, cat_key, item)
+        if status == "ok" and updated:
+            text, markup = build_store_item_view(cat_key, item_id, updated)
+            await safe_edit(update, context, text, markup, toast=f"Bought {item['name']}!")
+        elif status == "owned" and updated:
+            text, markup = build_store_item_view(cat_key, item_id, updated)
+            await safe_edit(update, context, text, markup, toast="Already owned")
+        elif status == "balance":
+            await safe_answer(query, f"❌ Low balance! Need ${fmt(item['price'])}.", show_alert=True)
+        else:
+            await safe_answer(query, "❌ Purchase failed.", show_alert=True)
+        return
+
+    # --- Jackpot Replay ---
+    m = re.fullmatch(r"jp_again_(\d+)", data)
+    if m:
+        if m.group(1) != tid:
+            await safe_answer(query, "⚠️ Ye button aapka nahi hai — /jackpot try karein!", show_alert=True)
+            return
+        await run_jackpot_spin(update, context)
+        return
+
+    # --- Quiz Answer ---
+    m = re.fullmatch(r"qz_ans_([A-Za-z0-9]+)_(\d)", data)
+    if m:
+        qz_id, chosen = m.group(1), int(m.group(2))
+        qz = rt().sessions.active_quizzes.get(qz_id)
+        if not qz:
+            await safe_answer(query, "⌛ Ye quiz expire ho chuka hai.", show_alert=True)
+            return
+        if qz["userId"] != tid:
+            await safe_answer(query, "⚠️ Ye aapka quiz nahi hai!", show_alert=True)
+            return
+        if qz["answered"]:
+            await safe_answer(query, "✅ Already answered!", show_alert=True)
+            return
+        qz["answered"] = True
+        rt().sessions.active_quizzes.pop(qz_id, None)
+        is_right = chosen == qz["correctIndex"]
+        final = await rt().db.settle_quiz(tid, qz["bet"], qz["payout"], is_right, qz["mode"])
+        if is_right:
+            text = (
+                f"● ✅ <b>{sb('CORRECT ANSWER')}</b>\n{TOP_DIV}\n"
+                f"Answer: <b>{esc(qz['correctText'])}</b>\n"
+                f"➤ Payout: <code>+${fmt(qz['payout'])}</code> ({qz['mult']}x)\n"
+                f"➤ Balance: <code>${fmt(final['balance'])}</code> · <code>+{CONFIG['XP']['GAME_WIN']} XP</code>"
+            )
+            toast = f"Won ${fmt(qz['payout'])}!"
+        else:
+            text = (
+                f"● ❌ <b>{sb('WRONG ANSWER')}</b>\n{TOP_DIV}\n"
+                f"Right answer: <b>{esc(qz['correctText'])}</b>\n"
+                f"➤ Lost: <code>-${fmt(qz['bet'])}</code> (→ Vault)\n"
+                f"➤ Balance: <code>${fmt(final['balance'])}</code> · <code>+{CONFIG['XP']['GAME_PLAY']} XP</code>"
+            )
+            toast = "Wrong answer!"
+        await safe_edit(
+            update, context, text,
+            kb([[btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal"), btn(f"✦ 📜 {sc('history')} ✦", "act_history")]]),
+            toast=toast,
+            touch_auto_delete=False,
+        )
+        return
+
+    # --- Mines (/bid) ---
+    m = re.fullmatch(r"bid_c_([A-Za-z0-9]+)_(\d)", data)
+    if m:
+        game_id, cell = m.group(1), int(m.group(2))
+        game = rt().sessions.active_mines.get(game_id)
+        if not game or not game["active"]:
+            await safe_answer(query, "⌛ Ye game khatam ho chuka hai.", show_alert=True)
+            return
+        if game["userId"] != tid:
+            await safe_answer(query, "⚠️ Ye aapka Mines board nahi hai!", show_alert=True)
+            return
+        if game.get("busy") or cell in game["opened"]:
             await safe_answer(query)
-            await safe_reply(update, context, text, markup, auto_delete=True, reply_to_msg=False)
-        else:
-            await safe_edit(update, context, text, markup, "Store updated")
-        return
-
-    if m := re.fullmatch(r"st_cat_(titles|artifacts|auras|passes)", data):
-        user = await DB.get_user(tg_user)
-        text, markup = build_store_category_view(m.group(1), user)
-        await safe_edit(update, context, text, markup, STORE_CATEGORIES[m.group(1)]["title"])
-        return
-
-    if m := re.fullmatch(r"st_itm_(titles|artifacts|auras|passes)_([A-Z]\d+)", data):
-        user = await DB.get_user(tg_user)
-        text, markup = build_store_item_view(m.group(1), m.group(2), user)
-        await safe_edit(update, context, text, markup, "Item details")
-        return
-
-    if m := re.fullmatch(r"st_eq_(T\d+)", data):
-        await _cb_store_equip(update, context, m.group(1))
-        return
-
-    if m := re.fullmatch(r"st_buy_(titles|artifacts|auras|passes)_([A-Z]\d+)", data):
-        await _cb_store_buy(update, context, m.group(1), m.group(2))
-        return
-
-    # --- Guild ---
-    if data == "gld_noop":
-        await safe_answer(query)
-        return
-
-    await _cb_guild_router(update, context, data)
-
-
-async def _cb_quiz_answer(update: Update, context: ContextTypes.DEFAULT_TYPE, qz_id: str, chosen: int) -> None:
-    query = update.callback_query
-    quiz = SESSIONS.active_quizzes.get(qz_id)
-    if not quiz or quiz["answered"]:
-        await safe_answer(query, "Ye question khatam ho chuka hai.")
-        return
-    if str(update.effective_user.id) != quiz["userId"]:
-        await safe_answer(query, "Ye kisi aur player ka quiz hai!", show_alert=True)
-        return
-    quiz["answered"] = True
-    SESSIONS.active_quizzes.pop(qz_id, None)
-    is_right = chosen == quiz["correctIndex"]
-    xp_gain = CONFIG["XP"]["GAME_WIN"] if is_right else CONFIG["XP"]["GAME_PLAY"]
-    if is_right:
-        updated = await DB.users.find_one_and_update(
-            {"telegramId": quiz["userId"]},
-            {"$inc": {"balance": quiz["payout"], "wins": 1, "xp": xp_gain}},
-            return_document=ReturnDocument.AFTER,
-        )
-    else:
-        updated, _ = await asyncio.gather(
-            DB.users.find_one_and_update(
-                {"telegramId": quiz["userId"]},
-                {"$inc": {"losses": 1, "xp": xp_gain}},
-                return_document=ReturnDocument.AFTER,
-            ),
-            DB.add_to_vault(quiz["bet"]),
-        )
-    before_lv = get_level_info(updated["xp"] - xp_gain)
-    lv = get_level_info(updated["xp"])
-    left = max(0, CONFIG["QUIZ_DAILY_LIMIT"] - updated["daily"]["quizUsed"])
-    lvl_up = f"\n🎉 <b>{sc('level up')}</b> › Lv. {before_lv['level']} → <b>Lv. {lv['level']}</b>" if lv["level"] > before_lv["level"] else ""
-    markup = kb([[btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")]])
-    if is_right:
-        await safe_answer(query, f"✅ Correct! +${fmt(quiz['payout'])} ({quiz['mult']}x)", show_alert=True)
-        text = (
-            f"● ✅ <b>{sb('SAHI JAWAAB')}</b>\n{TOP_DIV}\n"
-            f"➤ <b>{sc('bet')}</b> › <code>${fmt(quiz['bet'])}</code> → <b>${fmt(quiz['payout'])}</b> <i>({quiz['mult']}x)</i>\n"
-            f"➤ <b>{sc('bonus xp')}</b> › <code>+{xp_gain} XP</code>\n"
-            f"➤ <b>{sc('balance')}</b> › <code>${fmt(updated['balance'])}</code> · Lv.{lv['level']}{lvl_up}\n"
-            f"➤ <b>{sc('left today')}</b> › <code>{left}/{CONFIG['QUIZ_DAILY_LIMIT']}</code>\n{MID_DIV}\n"
-            f"<i>Next: <code>/quiz easy 1000</code> · {get_timestamp_ist()}</i>"
-        )
-    else:
-        await safe_answer(query, f"❌ Galat jawaab! (-${fmt(quiz['bet'])})", show_alert=True)
-        text = (
-            f"● ❌ <b>{sb('GALAT JAWAAB')}</b>\n{TOP_DIV}\n"
-            f"✔️ <b>{sc('answer')}</b> › <b>{esc(quiz['correctText'])}</b>\n"
-            f"➤ <b>{sc('lost bet')}</b> › <code>-${fmt(quiz['bet'])}</code> <i>(Vault)</i>\n"
-            f"➤ <b>{sc('bonus xp')}</b> › <code>+{xp_gain} XP</code>\n"
-            f"➤ <b>{sc('balance')}</b> › <code>${fmt(updated['balance'])}</code> · Lv.{lv['level']}{lvl_up}\n"
-            f"➤ <b>{sc('left today')}</b> › <code>{left}/{CONFIG['QUIZ_DAILY_LIMIT']}</code>\n{MID_DIV}\n"
-            f"<i>Next: <code>/quiz easy 1000</code> · {get_timestamp_ist()}</i>"
-        )
-    await safe_edit(update, context, text, markup, toast="", touch_auto_delete=False)
-
-
-async def _cb_bid_cell(update: Update, context: ContextTypes.DEFAULT_TYPE, game_id: str, idx: int) -> None:
-    query = update.callback_query
-    game = SESSIONS.active_mines.get(game_id)
-    if not game or not game["active"]:
-        await safe_answer(query, "Ye game band ho chuka hai.")
-        return
-    if game["busy"]:
-        await safe_answer(query, "⏳ Wait karein...")
-        return
-    if str(update.effective_user.id) != game["userId"]:
-        await safe_answer(query, "Ye game kisi aur player ka hai!", show_alert=True)
-        return
-    if idx in game["opened"]:
-        await safe_answer(query, "Ye tile pehle se khula hai!")
-        return
-    game["busy"] = True
-    try:
-        if idx in game["bombs"]:
-            game["active"] = False
-            SESSIONS.active_mines.pop(game_id, None)
-            updated, _ = await asyncio.gather(
-                DB.users.find_one_and_update(
-                    {"telegramId": game["userId"]},
-                    {"$inc": {"losses": 1, "bidLosses": 1, "xp": CONFIG["XP"]["GAME_PLAY"]}},
-                    return_document=ReturnDocument.AFTER,
-                ),
-                DB.add_to_vault(game["bet"]),
-            )
-            await safe_answer(query, "💥 BOOM! Bomb par click ho gaya!", show_alert=True)
-            text = (
-                f"『 💥 <b>{sb('BOOM · GAME OVER')}</b> 』\n{TOP_DIV}\n"
-                f"<b>{esc(trim_name(game['name'], 14))}</b> · {game['modeIcon']} <i>{game['modeLabel']}</i>\n"
-                f"<blockquote>▸ <b>{sc('lost stake')}</b> › <code>-${fmt(game['bet'])}</code> <i>(→ Vault)</i>\n"
-                f"▸ <b>{sc('cleared')}</b> › <code>{len(game['opened'])}/{game['safeTotal']}</code>\n"
-                f"▸ <b>{sc('bonus xp')}</b> › <code>+{CONFIG['XP']['GAME_PLAY']} XP</code></blockquote>\n{MID_DIV}\n"
-                f"▸ <b>{sc('balance')}</b> › <code>${fmt(updated['balance'])}</code>\n"
-                f"<i>Again: <code>/bid {game['bet']} {game['modeKey']}</code></i>"
-            )
-            await safe_edit(update, context, text, build_mine_keyboard(game, reveal_all=True), toast="", touch_auto_delete=False)
             return
+        game["busy"] = True
+        try:
+            if cell in game["bombs"]:
+                game["active"] = False
+                rt().sessions.active_mines.pop(game_id, None)
+                final = await rt().db.settle_bid(tid, game["bet"], 0, False, calc_bid_multiplier(game), game["modeKey"])
+                board_txt, markup = build_mine_board(game, reveal=True)
+                end_txt = f"{board_txt}\n{MID_DIV}\n💥 <b>BOOM!</b> Lost <code>-${fmt(game['bet'])}</code> · Bal <code>${fmt(final['balance'])}</code>"
+                await safe_edit(update, context, end_txt, markup, toast="💥 Bomb hit!", touch_auto_delete=False)
+                return
 
-        game["opened"].append(idx)
+            game["opened"].append(cell)
+            if len(game["opened"]) >= game["safeTotal"]:
+                game["active"] = False
+                rt().sessions.active_mines.pop(game_id, None)
+                mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
+                final = await rt().db.settle_bid(tid, game["bet"], payout, True, mult, game["modeKey"])
+                board_txt, markup = build_mine_board(game, reveal=True)
+                end_txt = f"{board_txt}\n{MID_DIV}\n🏆 <b>BOARD CLEARED!</b> Won <code>+${fmt(payout)}</code> ({mult:.1f}x) · Bal <code>${fmt(final['balance'])}</code>"
+                await safe_edit(update, context, end_txt, markup, toast=f"Cleared! +${fmt(payout)}", touch_auto_delete=False)
+                return
+
+            board_txt, markup = build_mine_board(game, reveal=False)
+            await safe_edit(update, context, board_txt, markup, toast=f"💎 Gem! {calc_bid_multiplier(game):.1f}×", touch_auto_delete=False)
+        finally:
+            game["busy"] = False
+        return
+
+    m = re.fullmatch(r"bid_out_([A-Za-z0-9]+)", data)
+    if m:
+        game_id = m.group(1)
+        game = rt().sessions.active_mines.get(game_id)
+        if not game or not game["active"]:
+            await safe_answer(query, "⌛ Ye game khatam ho chuka hai.", show_alert=True)
+            return
+        if game["userId"] != tid:
+            await safe_answer(query, "⚠️ Ye aapka Mines board nahi hai!", show_alert=True)
+            return
+        if not game["opened"]:
+            await safe_answer(query, "💎 Cashout se pehle kam se kam 1 gem open karein!", show_alert=True)
+            return
+        game["active"] = False
+        rt().sessions.active_mines.pop(game_id, None)
         mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
-        if len(game["opened"]) == game["safeTotal"]:
-            game["active"] = False
-            SESSIONS.active_mines.pop(game_id, None)
-            updated = await DB.users.find_one_and_update(
-                {"telegramId": game["userId"]},
-                {"$inc": {"balance": payout, "wins": 1, "bidWins": 1, "xp": CONFIG["XP"]["GAME_WIN"]}},
-                return_document=ReturnDocument.AFTER,
-            )
-            await safe_answer(query, f"🏆 ALL CLEAR! Won ${fmt(payout)} ({mult:.1f}×)", show_alert=True)
-            text = (
-                f"『 🏆 <b>{sb('PERFECT CLEAR')}</b> 』\n{TOP_DIV}\n"
-                f"<b>{esc(trim_name(game['name'], 14))}</b> · {game['modeIcon']} <i>{game['modeLabel']}</i>\n"
-                f"<blockquote>▸ <b>{sc('stake')}</b> › <code>${fmt(game['bet'])}</code> → <b>{mult:.1f}×</b>\n"
-                f"▸ <b>{sc('auto cashout')}</b> › <code>+${fmt(payout)}</code>\n"
-                f"▸ <b>{sc('bonus xp')}</b> › <code>+{CONFIG['XP']['GAME_WIN']} XP</code></blockquote>\n{MID_DIV}\n"
-                f"▸ <b>{sc('balance')}</b> › <code>${fmt(updated['balance'])}</code>\n"
-                f"<i>Again: <code>/bid {game['bet']} {game['modeKey']}</code></i>"
-            )
-            await safe_edit(update, context, text, build_mine_keyboard(game, reveal_all=True), toast="", touch_auto_delete=False)
+        final = await rt().db.settle_bid(tid, game["bet"], payout, True, mult, game["modeKey"])
+        board_txt, markup = build_mine_board(game, reveal=True)
+        end_txt = f"{board_txt}\n{MID_DIV}\n💸 <b>CASHED OUT!</b> Won <code>+${fmt(payout)}</code> ({mult:.1f}x) · Bal <code>${fmt(final['balance'])}</code>"
+        await safe_edit(update, context, end_txt, markup, toast=f"Cashed out ${fmt(payout)}!", touch_auto_delete=False)
+        return
+
+    # --- PvP Attack Duels ---
+    m = re.fullmatch(r"atk_dec_([A-Za-z0-9]+)", data)
+    if m:
+        duel_id = m.group(1)
+        duel = rt().sessions.active_attacks.get(duel_id)
+        if not duel or duel["status"] != "pending":
+            await safe_answer(query, "⌛ Ye duel active nahi hai.", show_alert=True)
             return
-        await safe_edit(update, context, build_mine_board_text(game), build_mine_keyboard(game), toast=f"💎 {mult:.1f}× · ${fmt(payout)}", touch_auto_delete=False)
-    finally:
-        game["busy"] = False
-
-
-async def _cb_bid_cashout(update: Update, context: ContextTypes.DEFAULT_TYPE, game_id: str) -> None:
-    query = update.callback_query
-    game = SESSIONS.active_mines.get(game_id)
-    if not game or not game["active"]:
-        await safe_answer(query, "Game already ended.")
-        return
-    if game["busy"]:
-        await safe_answer(query, "⏳ Wait karein...")
-        return
-    if str(update.effective_user.id) != game["userId"]:
-        await safe_answer(query, "Ye game kisi aur player ka hai!", show_alert=True)
-        return
-    if not game["opened"]:
-        await safe_answer(query, "Kam se kam 1 safe tile kholein pehle!", show_alert=True)
-        return
-    game["busy"] = True
-    game["active"] = False
-    SESSIONS.active_mines.pop(game_id, None)
-    try:
-        mult, payout = calc_bid_multiplier(game), calc_bid_payout(game)
-        updated = await DB.users.find_one_and_update(
-            {"telegramId": game["userId"]},
-            {"$inc": {"balance": payout, "wins": 1, "bidWins": 1, "xp": CONFIG["XP"]["GAME_WIN"]}},
-            return_document=ReturnDocument.AFTER,
-        )
-        await safe_answer(query, f"💸 Cashed out ${fmt(payout)} ({mult:.1f}×)!", show_alert=True)
-        text = (
-            f"『 ✅ <b>{sb('CASHOUT LOCKED')}</b> 』\n{TOP_DIV}\n"
-            f"<b>{esc(trim_name(game['name'], 14))}</b> · {game['modeIcon']} <i>{game['modeLabel']}</i>\n"
-            f"<blockquote>▸ <b>{sc('stake')}</b> › <code>${fmt(game['bet'])}</code> → <b>{mult:.1f}×</b>\n"
-            f"▸ <b>{sc('payout')}</b> › <code>+${fmt(payout)}</code>\n"
-            f"▸ <b>{sc('gems')}</b> › <code>{len(game['opened'])}/{game['safeTotal']}</code> · <code>+{CONFIG['XP']['GAME_WIN']} XP</code></blockquote>\n{MID_DIV}\n"
-            f"▸ <b>{sc('balance')}</b> › <code>${fmt(updated['balance'])}</code>\n"
-            f"<i>Again: <code>/bid {game['bet']} {game['modeKey']}</code></i>"
-        )
-        await safe_edit(update, context, text, build_mine_keyboard(game, reveal_all=True), toast="", touch_auto_delete=False)
-    finally:
-        game["busy"] = False
-
-
-async def _cb_attack_decline(update: Update, context: ContextTypes.DEFAULT_TYPE, duel_id: str) -> None:
-    query = update.callback_query
-    await cleanup_expired_duels(context.application)
-    duel = SESSIONS.active_attacks.get(duel_id)
-    if not duel or duel["status"] != "pending":
-        await safe_answer(query, "Duel expire ya khatam ho chuka hai.", show_alert=True)
-        return
-    if str(update.effective_user.id) != duel["p2Id"]:
-        await safe_answer(query, f"Sirf {trim_name(duel['p2Name'], 14)} hi reject kar sakte hain!", show_alert=True)
-        return
-    duel["status"] = "rejecting"
-    SESSIONS.active_attacks.pop(duel_id, None)
-    penalty = 0
-    updated_def: dict[str, Any] | None = None
-    for _ in range(2):
-        fresh = await DB.find_user_by_id(duel["p2Id"])
-        if not fresh:
-            break
-        calc = int(max(0, fresh["balance"]) * CONFIG["ATTACK_REJECT_PENALTY"])
-        if calc <= 0:
-            updated_def = fresh
-            break
-        res = await DB.users.find_one_and_update(
-            {"telegramId": duel["p2Id"], "balance": {"$gte": calc}},
-            {"$inc": {"balance": -calc}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if res:
-            penalty, updated_def = calc, res
-            break
-    await DB.add_to_vault(penalty)
-    await safe_answer(query, f"🏳️ Rejected! -${fmt(penalty)} (5% penalty)" if penalty > 0 else "🏳️ Duel rejected!", show_alert=True)
-    text = (
-        f"『 🏳️ <b>{sb('DUEL REJECTED')}</b> 』\n{TOP_DIV}\n"
-        f"<i>{esc(trim_name(duel['p2Name'], 16))} ne duel reject kiya — limit count nahi laga.</i>\n"
-        f"▸ <b>{sc('penalty')}</b> › <code>-${fmt(penalty)}</code> <i>(5% → Vault)</i>\n"
-        f"▸ <b>{sc('balance')}</b> › <code>${fmt((updated_def or {}).get('balance', 0))}</code>"
-    )
-    await safe_edit(update, context, text, toast="", touch_auto_delete=False)
-
-
-async def _cb_attack_accept(update: Update, context: ContextTypes.DEFAULT_TYPE, duel_id: str) -> None:
-    query = update.callback_query
-    await cleanup_expired_duels(context.application)
-    duel = SESSIONS.active_attacks.get(duel_id)
-    if not duel or duel["status"] != "pending":
-        await safe_answer(query, "Duel expire ya khatam ho chuka hai.", show_alert=True)
-        return
-    if str(update.effective_user.id) != duel["p2Id"]:
-        await safe_answer(query, f"Sirf {trim_name(duel['p2Name'], 14)} hi duel accept kar sakte hain!", show_alert=True)
-        return
-    duel["status"] = "locking"
-    try:
-        p1_f, p2_f = await asyncio.gather(DB.find_user_by_id(duel["p1Id"]), DB.find_user_by_id(duel["p2Id"]))
-        if not p1_f or not p2_f or p1_f["balance"] < duel["minBalRequired"] or p2_f["balance"] < duel["minBalRequired"]:
-            SESSIONS.active_attacks.pop(duel_id, None)
-            await safe_answer(query, f"Balance ${fmt(duel['minBalRequired'])} se kam ho gaya!", show_alert=True)
-            await safe_edit(update, context, f"『 ❌ <b>{sb('DUEL CANCELLED')}</b> 』\n{MID_DIV}\n<i>Minimum <code>${fmt(duel['minBalRequired'])}</code> balance requirement poori nahi hui.</i>", toast="", touch_auto_delete=False)
+        if tid != duel["p2Id"]:
+            await safe_answer(query, "⚠️ Sirf defender reject kar sakta hai.", show_alert=True)
             return
-
-        today = get_today_ist()
-        if (p1_f.get("daily") or {}).get("date") != today:
-            await DB.users.update_one({"telegramId": duel["p1Id"]}, {"$set": {"daily": fresh_daily_doc(today)}})
-
-        counted_p1 = await DB.users.find_one_and_update(
-            {"telegramId": duel["p1Id"], "daily.date": today, "daily.attackUsed": {"$lt": CONFIG["ATTACK_DAILY_LIMIT"]}},
-            {"$inc": {"daily.attackUsed": 1}},
-            return_document=ReturnDocument.AFTER,
+        duel["status"] = "declined"
+        rt().sessions.active_attacks.pop(duel_id, None)
+        penalty, new_bal = await rt().db.apply_attack_reject_penalty(duel["p2Id"])
+        await safe_edit(
+            update, context,
+            f"『 🏳️ <b>{sb('DUEL REJECTED')}</b> 』\n{TOP_DIV}\n"
+            f"<b>{esc(trim_name(duel['p2Name'], 14))}</b> ne duel reject kiya.\n"
+            f"▸ Penalty: <code>-${fmt(penalty)}</code> (5% → Vault) · Bal: <code>${fmt(new_bal)}</code>",
+            toast="Rejected (-5% penalty)",
+            touch_auto_delete=False,
         )
-        if not counted_p1:
-            SESSIONS.active_attacks.pop(duel_id, None)
-            await safe_answer(query, "Challenger ki daily attack limit poori ho gayi!", show_alert=True)
-            await safe_edit(update, context, f"『 🚫 <b>{sb('LIMIT REACHED')}</b> 』", toast="", touch_auto_delete=False)
-            return
-
-        p1_stake = int(p1_f["balance"] * CONFIG["ATTACK_STEAL_PERCENT"])
-        p2_stake = int(p2_f["balance"] * CONFIG["ATTACK_STEAL_PERCENT"])
-        p1_locked = await DB.users.find_one_and_update(
-            {"telegramId": duel["p1Id"], "balance": {"$gte": p1_stake}},
-            {"$inc": {"balance": -p1_stake}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not p1_locked:
-            await DB.users.update_one({"telegramId": duel["p1Id"], "daily.attackUsed": {"$gt": 0}}, {"$inc": {"daily.attackUsed": -1}})
-            SESSIONS.active_attacks.pop(duel_id, None)
-            await safe_edit(update, context, f"『 ❌ <b>{sb('DUEL CANCELLED')}</b> 』\n{MID_DIV}\n<i>Challenger ka balance kam pad gaya!</i>", toast="", touch_auto_delete=False)
-            return
-        p2_locked = await DB.users.find_one_and_update(
-            {"telegramId": duel["p2Id"], "balance": {"$gte": p2_stake}},
-            {"$inc": {"balance": -p2_stake}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not p2_locked:
-            await asyncio.gather(
-                DB.users.update_one({"telegramId": duel["p1Id"]}, {"$inc": {"balance": p1_stake}}),
-                DB.users.update_one({"telegramId": duel["p1Id"], "daily.attackUsed": {"$gt": 0}}, {"$inc": {"daily.attackUsed": -1}}),
-            )
-            SESSIONS.active_attacks.pop(duel_id, None)
-            await safe_edit(update, context, f"『 ❌ <b>{sb('DUEL CANCELLED')}</b> 』\n{MID_DIV}\n<i>Rival ka balance kam pad gaya!</i>", toast="", touch_auto_delete=False)
-            return
-
-        duel.update({"p1Name": p1_locked["name"], "p2Name": p2_locked["name"], "p1Stake": p1_stake, "p2Stake": p2_stake, "status": "playing", "last_action_at": time.monotonic()})
-        markup = kb([[btn(f"✦ 🎲 {sc('roll')} · {trim_name(duel['p1Name'], 12)} ✦", f"atk_roll_{duel_id}")]])
-        await safe_edit(update, context, build_attack_board(duel), markup, toast="⚔️ Duel Accepted — Round 1 Started!", touch_auto_delete=False)
-    except Exception:
-        if duel["status"] == "locking":
-            duel["status"] = "pending"
-        raise
-
-
-async def _cb_attack_roll(update: Update, context: ContextTypes.DEFAULT_TYPE, duel_id: str) -> None:
-    query = update.callback_query
-    duel = SESSIONS.active_attacks.get(duel_id)
-    if not duel or duel["status"] != "playing":
-        await safe_answer(query, "Duel khatam ho chuka hai.", show_alert=True)
         return
-    if duel.get("rolling"):
-        await safe_answer(query, "⏳ Dice roll ho raha hai, wait karein...")
-        return
-    expected_id = duel["p1Id"] if duel["turn"] == 1 else duel["p2Id"]
-    if str(update.effective_user.id) != expected_id:
-        await safe_answer(query, "Abhi aapki turn nahi hai!", show_alert=True)
-        return
-    duel["rolling"] = True
-    duel["last_action_at"] = time.monotonic()
-    await safe_answer(query, "🎲 Dice rolling...")
-    try:
-        dice_msg = await context.bot.send_dice(chat_id=duel["chatId"], reply_to_message_id=duel.get("msgId"))
-        val = dice_msg.dice.value if dice_msg.dice else random.randint(1, 6)
-        await asyncio.sleep(3.0)
+
+    m = re.fullmatch(r"atk_acc_([A-Za-z0-9]+)", data)
+    if m:
+        duel_id = m.group(1)
+        duel = rt().sessions.active_attacks.get(duel_id)
+        if not duel or duel["status"] != "pending":
+            await safe_answer(query, "⌛ Ye duel active nahi hai.", show_alert=True)
+            return
+        if tid != duel["p2Id"]:
+            await safe_answer(query, "⚠️ Sirf defender accept kar sakta hai.", show_alert=True)
+            return
+        duel["status"] = "locking"
+        status, info = await rt().db.lock_attack_duel(duel["p1Id"], duel["p2Id"], duel["minBalRequired"])
+        if status != "ok":
+            rt().sessions.active_attacks.pop(duel_id, None)
+            msgs = {"balance": "Balance requirement fail ho gayi.", "limit": "Attacker ki daily limit khatam ho gayi.", "missing": "Player missing."}
+            await safe_edit(update, context, f"❌ {msgs.get(status, 'Duel cancel ho gaya.')}", toast="Cancelled", touch_auto_delete=False)
+            return
+        duel["status"] = "playing"
+        duel["p1Stake"] = info["p1_stake"]
+        duel["p2Stake"] = info["p2_stake"]
         duel["last_action_at"] = time.monotonic()
-
-        if duel["turn"] == 1:
-            duel["p1Roll"], duel["turn"], duel["rolling"] = val, 2, False
-            markup = kb([[btn(f"✦ 🎲 {sc('roll')} · {trim_name(duel['p2Name'], 12)} ✦", f"atk_roll_{duel_id}")]])
-            await safe_edit(update, context, build_attack_board(duel), markup, toast="", touch_auto_delete=False)
-            return
-
-        p1_v, p2_v = duel["p1Roll"], val
-        if p1_v > p2_v:
-            duel["p1Score"] += 1
-            win_lbl = f"<b>{esc(trim_name(duel['p1Name'], 10))}</b>"
-        elif p2_v > p1_v:
-            duel["p2Score"] += 1
-            win_lbl = f"<b>{esc(trim_name(duel['p2Name'], 10))}</b>"
-        else:
-            win_lbl = f"<i>{sc('tie')}</i>"
-        duel["history"].append(f"<code>R{duel['round']}</code> · {p1_v} ▸ {p2_v} · {win_lbl}")
-        duel["p1Roll"] = None
-
-        if duel["round"] >= 5 and duel["p1Score"] != duel["p2Score"]:
-            duel["status"] = "finishing"
-            SESSIONS.active_attacks.pop(duel_id, None)
-            p1_won = duel["p1Score"] > duel["p2Score"]
-            w_id, l_id = (duel["p1Id"], duel["p2Id"]) if p1_won else (duel["p2Id"], duel["p1Id"])
-            w_name, l_name = (duel["p1Name"], duel["p2Name"]) if p1_won else (duel["p2Name"], duel["p1Name"])
-            w_score, l_score = (duel["p1Score"], duel["p2Score"]) if p1_won else (duel["p2Score"], duel["p1Score"])
-            refund, stolen = (duel["p1Stake"], duel["p2Stake"]) if p1_won else (duel["p2Stake"], duel["p1Stake"])
-
-            w_user, l_user = await asyncio.gather(
-                DB.users.find_one_and_update({"telegramId": w_id}, {"$inc": {"balance": refund + stolen, "wins": 1, "attackWins": 1, "xp": CONFIG["XP"]["GAME_WIN"]}}, return_document=ReturnDocument.AFTER),
-                DB.users.find_one_and_update({"telegramId": l_id}, {"$inc": {"losses": 1, "attackLosses": 1, "xp": CONFIG["XP"]["GAME_PLAY"]}}, return_document=ReturnDocument.AFTER),
-            )
-            w_before, w_lv, l_lv = get_level_info(w_user["xp"] - CONFIG["XP"]["GAME_WIN"]), get_level_info(w_user["xp"]), get_level_info(l_user["xp"])
-            lvl_up = " <i>(Lv Up!)</i>" if w_lv["level"] > w_before["level"] else ""
-            text = (
-                f"『 🏆 <b>{sb('CLASH VICTORY')}</b> 』\n{TOP_DIV}\n"
-                f"<blockquote>👑 <b>{esc(trim_name(w_name, 14))}</b> <i>defeated</i> <b>{esc(trim_name(l_name, 14))}</b>\n"
-                f"▸ <b>{sc('score')}</b> › <code>{w_score} – {l_score}</code>\n"
-                f"▸ <b>{sc('stolen')}</b> › <code>+${fmt(stolen)}</code> <i>(25%)</i>\n"
-                f"▸ <b>{sc('reward')}</b> › <code>+{CONFIG['XP']['GAME_WIN']} XP</code>{lvl_up}</blockquote>\n{MID_DIV}\n"
-                + "\n".join(duel["history"][-8:]) + f"\n{MID_DIV}\n"
-                f"▸ <b>{esc(trim_name(w_name, 12))}</b> › <code>${fmt(w_user['balance'])}</code> · Lv.{w_lv['level']}\n"
-                f"▸ <b>{esc(trim_name(l_name, 12))}</b> › <code>${fmt(l_user['balance'])}</code> · Lv.{l_lv['level']}"
-            )
-            markup = kb([[btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")]])
-            await safe_edit(update, context, text, markup, toast="", touch_auto_delete=False)
-            return
-
-        duel["round"] += 1
-        duel["turn"] = 1
-        duel["rolling"] = False
-        markup = kb([[btn(f"✦ 🎲 {sc('roll')} · {trim_name(duel['p1Name'], 12)} ✦", f"atk_roll_{duel_id}")]])
-        await safe_edit(update, context, build_attack_board(duel), markup, toast="", touch_auto_delete=False)
-    except Exception:
-        if duel["status"] == "playing":
-            duel["rolling"] = False
-        raise
-
-
-async def _cb_transfer_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE, txn_id: str) -> None:
-    query = update.callback_query
-    await cleanup_expired_transfers(context.application)
-    txn = SESSIONS.active_transfers.get(txn_id)
-    if not txn or txn["status"] != "pending":
-        await safe_answer(query, "Ye transfer expire ya complete ho chuka hai.", show_alert=True)
-        return
-    if str(update.effective_user.id) != txn["senderId"]:
-        await safe_answer(query, "Sirf sender hi cancel kar sakte hain!", show_alert=True)
-        return
-    txn["status"] = "cancelled"
-    SESSIONS.active_transfers.pop(txn_id, None)
-    await safe_edit(update, context, f"『 ✕ <b>{sb('TRANSFER CANCELLED')}</b> 』\n{MID_DIV}\n<i><code>#{txn_id}</code> cancel ho gaya — koi $ nahi kata.</i>", toast="Transfer cancelled.")
-
-
-async def _cb_transfer_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, txn_id: str) -> None:
-    query = update.callback_query
-    await cleanup_expired_transfers(context.application)
-    txn = SESSIONS.active_transfers.get(txn_id)
-    if not txn or txn["status"] != "pending":
-        await safe_answer(query, "Ye transfer expire ya complete ho chuka hai.", show_alert=True)
-        return
-    if str(update.effective_user.id) != txn["senderId"]:
-        await safe_answer(query, "Sirf sender hi confirm kar sakte hain!", show_alert=True)
-        return
-    txn["status"] = "processing"
-    SESSIONS.active_transfers.pop(txn_id, None)
-
-    tax, fee_label = get_transfer_fee(txn["amount"])
-    received = txn["amount"] - tax
-    sender = await DB.users.find_one_and_update(
-        {"telegramId": txn["senderId"], "balance": {"$gte": txn["amount"]}},
-        {"$inc": {"balance": -txn["amount"]}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not sender:
-        await safe_answer(query, "Balance kam pad gaya!", show_alert=True)
-        await safe_edit(update, context, f"『 ❌ <b>{sb('TRANSFER FAILED')}</b> 』\n{MID_DIV}\n<i>Sender ka balance ab sufficient nahi hai.</i>", toast="")
-        return
-    receiver = await DB.users.find_one_and_update(
-        {"telegramId": txn["receiverId"]},
-        {"$inc": {"balance": received}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not receiver:
-        await DB.users.update_one({"telegramId": txn["senderId"]}, {"$inc": {"balance": txn["amount"]}})
-        await safe_answer(query, "Receiver account nahi mila — $ refund ho gaye.", show_alert=True)
-        await safe_edit(update, context, f"『 ❌ <b>{sb('TRANSFER FAILED')}</b> 』\n{MID_DIV}\n<i>Refunded <code>${fmt(txn['amount'])}</code>.</i>", toast="")
-        return
-    await DB.add_to_vault(tax)
-    s_name, r_name = esc(trim_name(sender["name"], 14)), esc(trim_name(receiver["name"], 14))
-    try:
-        await context.bot.send_message(
-            chat_id=int(txn["receiverId"]),
-            text=(
-                f"『 📥 <b>{sb('MONEY RECEIVED')}</b> 』\n{MID_DIV}\n"
-                f"<b>{s_name}</b> ne aapko <code>+${fmt(received)}</code> transfer kiye!\n"
-                f"▸ <b>{sc('sent')}</b> › <code>${fmt(txn['amount'])}</code> · <b>{sc('tax')}</b> › {fee_label}\n"
-                f"▸ <b>{sc('receipt')}</b> › <code>#{txn_id}</code>\n"
-                f"▸ <b>{sc('balance')}</b> › <code>${fmt(receiver['balance'])}</code>"
-            ),
-            parse_mode=ParseMode.HTML,
+        await safe_edit(
+            update, context,
+            build_attack_board(duel),
+            kb([[btn(f"🎲 {sc('roll dice')}", f"atk_roll_{duel['id']}")]]),
+            toast="⚔️ Duel started!",
+            touch_auto_delete=False,
         )
-    except Exception:
-        pass
-    receipt = (
-        f"『 ✅ <b>{sb('TRANSFER COMPLETE')}</b> 』\n{TOP_DIV}\n<b>{sc('receipt')}</b> <code>#{txn_id}</code>\n"
-        f"<blockquote>📤 <b>{s_name}</b> → 📥 <b>{r_name}</b>\n"
-        f"▸ <b>{sc('amount')}</b> › <code>${fmt(txn['amount'])}</code>\n"
-        f"▸ <b>{sc('tax')}</b> › {fee_label}\n"
-        f"▸ <b>{sc('received')}</b> › <code>+${fmt(received)}</code></blockquote>\n{MID_DIV}\n"
-        f"▸ <b>{sc('your balance')}</b> › <code>${fmt(sender['balance'])}</code>\n"
-        f"▸ <b>{sc('time')}</b> › <code>{get_timestamp_ist()}</code>\n{MID_DIV}\n"
-        f"<i>{sc('aniverse arena · verified receipt')}</i>"
-    )
-    markup = kb([[btn(f"✦ 👤 {sc('profile')} ✦", "act_rank"), btn(f"✦ 🏆 {sc('top')} ✦", "act_lb")]])
-    await safe_edit(update, context, receipt, markup, toast=f"✅ ${fmt(received)} sent (Tax ${fmt(tax)})!")
-
-
-async def _cb_store_equip(update: Update, context: ContextTypes.DEFAULT_TYPE, title_id: str) -> None:
-    query = update.callback_query
-    title_obj = find_store_item("titles", title_id)
-    if not title_obj:
-        await safe_answer(query, "Title not found.", show_alert=True)
         return
-    updated = await DB.users.find_one_and_update(
-        {"telegramId": str(update.effective_user.id), "ownedTitles": title_id},
-        {"$set": {"equippedTitle": title_id}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not updated:
-        await safe_answer(query, "Pehle ye title store se buy karein!", show_alert=True)
-        return
-    text, markup = build_store_item_view("titles", title_id, updated)
-    await safe_edit(update, context, text, markup, f"Equipped {title_obj['name']}!")
 
+    m = re.fullmatch(r"atk_roll_([A-Za-z0-9]+)", data)
+    if m:
+        duel = rt().sessions.active_attacks.get(m.group(1))
+        if not duel:
+            await safe_answer(query, "⌛ Ye duel khatam ho chuka hai.", show_alert=True)
+            return
+        await _resolve_duel_roll(update, context, duel, tid)
+        return
 
-async def _cb_store_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, cat_key: str, item_id: str) -> None:
-    query = update.callback_query
-    uid = str(update.effective_user.id)
-    lock_key = f"store_{uid}"
-    if lock_key in SESSIONS.active_locks:
-        await safe_answer(query, "⏳ Purchase chal rahi hai...")
+    # --- Transfer Confirmation Ticket ---
+    m = re.fullmatch(r"txn_no_(TX[A-Z0-9]+)", data)
+    if m:
+        txn = rt().sessions.active_transfers.get(m.group(1))
+        if not txn or txn["status"] != "pending":
+            await safe_answer(query, "⌛ Ticket expired ya already processed.", show_alert=True)
+            return
+        if tid != txn["senderId"]:
+            await safe_answer(query, "⚠️ Sirf sender cancel kar sakta hai.", show_alert=True)
+            return
+        txn["status"] = "cancelled"
+        rt().sessions.active_transfers.pop(txn["id"], None)
+        await safe_edit(update, context, f"『 ✕ <b>{sb('TRANSFER CANCELLED')}</b> 』\n<i><code>#{txn['id']}</code> · Koi amount nahi kata.</i>", toast="Cancelled")
         return
-    item = find_store_item(cat_key, item_id)
-    if not item:
-        await safe_answer(query, "Item not found.", show_alert=True)
-        return
-    SESSIONS.active_locks.add(lock_key)
-    try:
-        await DB.get_user(update.effective_user)
-        is_title = cat_key == "titles"
-        arr_field = "ownedTitles" if is_title else "inventory"
-        update_doc: dict[str, Any] = {"$inc": {"balance": -item["price"]}, "$addToSet": {arr_field: item["id"]}}
-        if is_title:
-            update_doc["$set"] = {"equippedTitle": item["id"]}
-        updated = await DB.users.find_one_and_update(
-            {"telegramId": uid, "balance": {"$gte": item["price"]}, arr_field: {"$ne": item["id"]}},
-            update_doc,
-            return_document=ReturnDocument.AFTER,
+
+    m = re.fullmatch(r"txn_ok_(TX[A-Z0-9]+)", data)
+    if m:
+        txn = rt().sessions.active_transfers.get(m.group(1))
+        if not txn or txn["status"] != "pending":
+            await safe_answer(query, "⌛ Ticket expired ya already processed.", show_alert=True)
+            return
+        if tid != txn["senderId"]:
+            await safe_answer(query, "⚠️ Sirf sender confirm kar sakta hai.", show_alert=True)
+            return
+        txn["status"] = "processing"
+        tax, fee_lbl = get_transfer_fee(txn["amount"])
+        status, s_new, r_new = await rt().db.execute_transfer(
+            txn["senderId"], txn["receiverId"], txn["amount"], tax, f"#{txn['id']}"
         )
-        if not updated:
-            fresh = await DB.find_user_by_id(uid)
-            already = item["id"] in ((fresh or {}).get(arr_field) or [])
-            await safe_answer(query, "Ye item aapke paas pehle se hai!" if already else f"Kam balance! ${fmt(item['price'])} chahiye.", show_alert=True)
+        rt().sessions.active_transfers.pop(txn["id"], None)
+        if status != "ok" or not s_new or not r_new:
+            await safe_edit(update, context, "❌ Transfer failed — balance insufficient ya user missing.", toast="Failed")
             return
-        await DB.add_to_vault(item["price"])
-        text, markup = build_store_item_view(cat_key, item["id"], updated)
-        await safe_edit(update, context, text, markup, f"Bought & equipped {item['name']}!" if is_title else f"Bought {item['name']}!")
-    finally:
-        SESSIONS.active_locks.discard(lock_key)
-
-
-async def _cb_guild_router(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
-    query = update.callback_query
-    uid = str(update.effective_user.id)
-    SESSIONS.cleanup_guild_invites()
-
-    if m := re.fullmatch(r"gld_inv_(ok|no)_([A-Za-z0-9]+)", data):
-        action, inv_id = m.group(1), m.group(2)
-        inv = SESSIONS.active_guild_invites.get(inv_id)
-        if not inv:
-            await safe_answer(query, "Invite expire ho chuka hai.", show_alert=True)
-            return
-        if uid != inv["targetId"]:
-            await safe_answer(query, "Ye invite aapke liye nahi hai!", show_alert=True)
-            return
-        if action == "no":
-            SESSIONS.active_guild_invites.pop(inv_id, None)
-            await safe_edit(update, context, f"『 ✕ <b>{sb('INVITE DECLINED')}</b> 』", toast="Invite declined.")
-            return
-        guild = await DB.find_guild(inv["guildId"])
-        if not guild:
-            SESSIONS.active_guild_invites.pop(inv_id, None)
-            await safe_answer(query, "Guild exist nahi karti.", show_alert=True)
-            return
-        if await DB.users.count_documents({"guildId": guild["_id"], **EXCLUDED_USER_FILTER}) >= CONFIG["GUILD_MAX_MEMBERS"]:
-            SESSIONS.active_guild_invites.pop(inv_id, None)
-            await safe_answer(query, "Guild already 10/10 full hai!", show_alert=True)
-            return
-        joined = await DB.users.find_one_and_update({"telegramId": uid, "guildId": None}, {"$set": {"guildId": guild["_id"]}}, return_document=ReturnDocument.AFTER)
-        SESSIONS.active_guild_invites.pop(inv_id, None)
-        if not joined:
-            await safe_answer(query, "Aap pehle se kisi guild me hain!", show_alert=True)
-            return
-        text, markup = await build_guild_panel_view(guild, uid)
-        await safe_edit(update, context, text, markup, f"✅ Joined {guild['name']}!")
-        return
-
-    if m := re.fullmatch(r"gld_panel_([a-f0-9]{24})", data):
-        guild = await DB.find_guild(m.group(1))
-        if not guild:
-            await safe_answer(query, "Guild nahi mili.", show_alert=True)
-            return
-        text, markup = await build_guild_panel_view(guild, uid)
-        await safe_edit(update, context, text, markup, "Guild refreshed")
-        return
-
-    if m := re.fullmatch(r"gld_titles_([a-f0-9]{24})", data):
-        guild = await DB.find_guild(m.group(1))
-        if not guild:
-            await safe_answer(query, "Guild nahi mili.", show_alert=True)
-            return
-        members = await DB.get_guild_members(guild["_id"])
-        total = sum(int(x.get("balance") or 0) for x in members)
-        text, markup = build_guild_titles_view(guild, total, uid)
-        await safe_edit(update, context, text, markup, "Guild Titles")
-        return
-
-    if m := re.fullmatch(r"gld_(buytitle|settitle)_([a-f0-9]{24})_(GT[1-4])", data):
-        action, gid, title_id = m.group(1), m.group(2), m.group(3)
-        guild = await DB.find_guild(gid)
-        if not guild or str(guild["leaderId"]) != uid:
-            await safe_answer(query, "Sirf Leader guild title change kar sakta hai!", show_alert=True)
-            return
-        t_obj = next((t for t in GUILD_TITLES if t["id"] == title_id), None)
-        if not t_obj:
-            await safe_answer(query, "Title nahi mila.", show_alert=True)
-            return
-        owned = get_guild_owned_titles(guild)
-        if action == "buytitle":
-            if title_id in owned:
-                await safe_answer(query, "Ye title already owned hai!", show_alert=True)
-                return
-            if t_obj["price"] > 0:
-                charged = await DB.users.find_one_and_update({"telegramId": uid, "balance": {"$gte": t_obj["price"]}}, {"$inc": {"balance": -t_obj["price"]}}, return_document=ReturnDocument.AFTER)
-                if not charged:
-                    await safe_answer(query, f"Kam balance! ${fmt(t_obj['price'])} chahiye.", show_alert=True)
-                    return
-            updated_g = await DB.guilds.find_one_and_update(
-                {"_id": guild["_id"], "ownedTitles": {"$ne": title_id}},
-                {"$addToSet": {"ownedTitles": title_id}, "$set": {"guildTitleId": title_id}},
-                return_document=ReturnDocument.AFTER,
+        received = txn["amount"] - tax
+        try:
+            await context.bot.send_message(
+                chat_id=int(r_new["telegram_id"]),
+                text=(
+                    f"💸 <b>Transfer Received</b> <code>#{txn['id']}</code>\n"
+                    f"From: <b>{esc(s_new['name'])}</b>\n"
+                    f"Received: <code>+${fmt(received)}</code> (Tax {fee_lbl})\n"
+                    f"New Balance: <code>${fmt(r_new['balance'])}</code>"
+                ),
+                parse_mode=ParseMode.HTML,
             )
-            if not updated_g:
-                if t_obj["price"] > 0:
-                    await DB.users.update_one({"telegramId": uid}, {"$inc": {"balance": t_obj["price"]}})
-                await safe_answer(query, "Title already unlocked!", show_alert=True)
-                return
-            if t_obj["price"] > 0:
-                await DB.add_to_vault(t_obj["price"])
-            guild = updated_g
-            toast = f"Bought & equipped {t_obj['name']}!"
-        else:
-            if title_id not in owned:
-                await safe_answer(query, "Pehle ye title buy karein!", show_alert=True)
-                return
-            await DB.guilds.update_one({"_id": guild["_id"]}, {"$set": {"guildTitleId": title_id}})
-            guild["guildTitleId"] = title_id
-            toast = f"Equipped {t_obj['name']}!"
-        members = await DB.get_guild_members(guild["_id"])
-        total = sum(int(x.get("balance") or 0) for x in members)
-        text, markup = build_guild_titles_view(guild, total, uid)
-        await safe_edit(update, context, text, markup, toast)
-        return
-
-    if m := re.fullmatch(r"gld_roles_([a-f0-9]{24})_(\d+)", data):
-        guild = await DB.find_guild(m.group(1))
-        if not guild or str(guild["leaderId"]) != uid:
-            await safe_answer(query, "Sirf Leader roles manage kar sakta hai!", show_alert=True)
-            return
-        text, markup = await build_guild_roles_view(guild, int(m.group(2)))
-        await safe_edit(update, context, text, markup, "Roles")
-        return
-
-    if m := re.fullmatch(r"gld_vice_([a-f0-9]{24})_(\d+)_(\d+)", data):
-        gid, target_id, page = m.group(1), m.group(2), int(m.group(3))
-        guild = await DB.find_guild(gid)
-        if not guild or str(guild["leaderId"]) != uid:
-            await safe_answer(query, "Sirf Leader roles change kar sakta hai!", show_alert=True)
-            return
-        vices = set(guild.get("viceLeaderIds") or [])
-        if target_id in vices:
-            await DB.guilds.update_one({"_id": guild["_id"]}, {"$pull": {"viceLeaderIds": target_id}})
-            toast = "Demoted to Member"
-        else:
-            await DB.guilds.update_one({"_id": guild["_id"]}, {"$addToSet": {"viceLeaderIds": target_id}})
-            toast = "Promoted to Vice-Leader"
-        fresh = await DB.find_guild(guild["_id"])
-        text, markup = await build_guild_roles_view(fresh or guild, page)
-        await safe_edit(update, context, text, markup, toast)
-        return
-
-    if m := re.fullmatch(r"gld_lead_([a-f0-9]{24})_(\d+)", data):
-        gid, target_id = m.group(1), m.group(2)
-        guild = await DB.find_guild(gid)
-        if not guild or str(guild["leaderId"]) != uid:
-            await safe_answer(query, "Sirf current Leader ownership transfer kar sakta hai!", show_alert=True)
-            return
-        updated_g = await DB.guilds.find_one_and_update(
-            {"_id": guild["_id"]},
-            {"$set": {"leaderId": target_id}, "$pull": {"viceLeaderIds": target_id}},
-            return_document=ReturnDocument.AFTER,
+        except Exception:
+            pass
+        await safe_edit(
+            update, context,
+            f"『 ✅ <b>{sb('TRANSFER COMPLETE')}</b> 』\n{TOP_DIV}\n"
+            f"<code>#{txn['id']}</code> · <b>{esc(trim_name(s_new['name'], 12))}</b> → <b>{esc(trim_name(r_new['name'], 12))}</b>\n"
+            f"▸ Sent: <code>${fmt(txn['amount'])}</code> · Tax: {fee_lbl} → Vault\n"
+            f"▸ Received: <code>+${fmt(received)}</code>\n"
+            f"▸ Your Balance: <code>${fmt(s_new['balance'])}</code>",
+            kb([[btn(f"✦ 📜 {sc('history')} ✦", "act_history"), btn(f"✦ 💰 {sc('wallet')} ✦", "act_bal")]]),
+            toast="Transfer sent!",
         )
-        text, markup = await build_guild_panel_view(updated_g or guild, uid)
-        await safe_edit(update, context, text, markup, "New Leader assigned!")
         return
 
-    if m := re.fullmatch(r"gld_kick_([a-f0-9]{24})_(\d+)_(\d+)", data):
-        gid, target_id, page = m.group(1), m.group(2), int(m.group(3))
-        guild = await DB.find_guild(gid)
-        if not guild or str(guild["leaderId"]) != uid:
-            await safe_answer(query, "Sirf Leader kisi ko kick kar sakta hai!", show_alert=True)
-            return
-        if target_id == str(guild["leaderId"]):
-            await safe_answer(query, "Leader ko kick nahi kar sakte.", show_alert=True)
-            return
-        await DB.users.update_one({"telegramId": target_id, "guildId": guild["_id"]}, {"$set": {"guildId": None}})
-        updated_g = await DB.guilds.find_one_and_update({"_id": guild["_id"]}, {"$pull": {"viceLeaderIds": target_id}}, return_document=ReturnDocument.AFTER)
-        text, markup = await build_guild_roles_view(updated_g or guild, page)
-        await safe_edit(update, context, text, markup, "Member kicked!")
+    # --- Guild Callbacks ---
+    if data.startswith("gld_"):
+        await _handle_guild_callback(update, context, data, tid)
         return
 
-    if m := re.fullmatch(r"gld_leave_([a-f0-9]{24})", data):
-        guild = await DB.find_guild(m.group(1))
-        if not guild:
-            await safe_answer(query, "Guild nahi mili.", show_alert=True)
-            return
-        if str(guild["leaderId"]) == uid:
-            await safe_answer(query, "Leader pehle kisi aur ko Leader banayein ya Disband karein.", show_alert=True)
-            return
-        await DB.users.update_one({"telegramId": uid, "guildId": guild["_id"]}, {"$set": {"guildId": None}})
-        await DB.guilds.update_one({"_id": guild["_id"]}, {"$pull": {"viceLeaderIds": uid}})
-        await safe_edit(update, context, f"🚪 Aapne <b>{esc(guild['name'])}</b> leave kar di.", toast="Guild left!")
-        return
-
-    if m := re.fullmatch(r"gld_disband_([a-f0-9]{24})", data):
-        guild = await DB.find_guild(m.group(1))
-        if not guild or str(guild["leaderId"]) != uid:
-            await safe_answer(query, "Sirf Leader disband kar sakta hai!", show_alert=True)
-            return
-        await DB.users.update_many({"guildId": guild["_id"]}, {"$set": {"guildId": None}})
-        await DB.guilds.delete_one({"_id": guild["_id"]})
-        await safe_edit(update, context, f"🗑️ Guild <b>{esc(guild['name'])}</b> disband ho gayi.", toast="Guild disbanded!")
+    await safe_answer(query)
 
 
 # ============================================================================
-# 10. ERROR HANDLER, BACKGROUND SWEEP & APPLICATION BOOTSTRAP
+# 10. LIFECYCLE, ERROR HANDLER, APPLICATION BUILDER & ENTRYPOINT
 # ============================================================================
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log unhandled exceptions cleanly without crashing the polling loop."""
-    logger.exception("Unhandled bot error (update=%s): %s", type(update).__name__, context.error)
+    """Centralized resilience handler preventing silent crashes."""
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut, RetryAfter)):
+        rt().log.warning("Transient Telegram error: %s", err)
+        return
+    rt().log.exception("Unhandled exception while processing update %r", update, exc_info=err)
 
 
 async def periodic_cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Sweep expired duels, transfers, and guild invites every 30 seconds."""
-    await cleanup_expired_duels(context.application)
-    await cleanup_expired_transfers(context.application)
-    SESSIONS.cleanup_guild_invites()
+    """Expire stale duels, transfer tickets, and guild invites every 30s."""
+    try:
+        await cleanup_expired_duels(context.application)
+        await cleanup_expired_transfers(context.application)
+        rt().sessions.cleanup_invites()
+    except Exception as exc:
+        rt().log.warning("Periodic cleanup error: %s", exc)
 
 
 async def post_init(app: Application) -> None:
-    """Connect MongoDB, register Telegram commands, and schedule sweep job."""
-    await DB.connect_and_init()
+    """Initialize SQLite 3 WAL schema, register Telegram menu commands, and start cleanup job."""
+    await rt().db.init()
     commands = [
-        BotCommand("start", "🌌 ᴡᴇʟᴄᴏᴍᴇ"),
-        BotCommand("checkin", "🎁 ᴅᴀɪʟʏ ʙᴏɴᴜꜱ"),
-        BotCommand("rank", "👤 ᴘʀᴏꜰɪʟᴇ"),
-        BotCommand("leaderboard", "🏆 ᴛᴏᴘ ʀᴀɴᴋꜱ"),
-        BotCommand("dice", "🎲 ᴅɪᴄᴇ ʙᴇᴛ"),
-        BotCommand("jackpot", "🎰 ᴊᴀᴄᴋᴘᴏᴛ"),
-        BotCommand("quiz", "🧠 ᴀɴɪᴍᴇ ǫᴜɪᴢ"),
-        BotCommand("bid", "💣 ᴍɪɴᴇꜱ"),
-        BotCommand("attack", "⚔️ ᴀᴛᴛᴀᴄᴋ ᴜꜱᴇʀ"),
-        BotCommand("transfer", "💸 ꜱᴇɴᴅ ᴍᴏɴᴇʏ"),
-        BotCommand("guild", "🛡️ ɢᴜɪʟᴅ ʜᴜʙ"),
-        BotCommand("auction", "🏛 ᴀᴜᴄᴛɪᴏɴ"),
-        BotCommand("betcard", "🃏 ʙɪᴅ ᴄᴀʀᴅ"),
-        BotCommand("trade", "🛒 ᴄᴀʀᴅ ᴍᴀʀᴋᴇᴛ"),
-        BotCommand("guide", "📖 ɢᴜɪᴅᴇ"),
-        BotCommand("store", "🛍 ꜱᴛᴏʀᴇ"),
+        BotCommand("start", "Open Aniverse Arena dashboard"),
+        BotCommand("rank", "View profile card & stats"),
+        BotCommand("bal", "Wallet, streak & daily quotas"),
+        BotCommand("history", "View SQLite transaction ledger"),
+        BotCommand("checkin", "Daily $1,000 + streak bonus"),
+        BotCommand("dice", "Play dice multiplier (1x-6x)"),
+        BotCommand("jackpot", "Spin 3-reel anime jackpot"),
+        BotCommand("quiz", "Play Hinglish anime trivia"),
+        BotCommand("bid", "Play 3x3 Mines arena"),
+        BotCommand("attack", "Challenge a player to PvP duel"),
+        BotCommand("transfer", "Send money with confirmation"),
+        BotCommand("store", "Buy titles, artifacts & auras"),
+        BotCommand("guild", "Manage your guild in DM"),
+        BotCommand("leaderboard", "Rich, guild & level rankings"),
+        BotCommand("guide", "Interactive 4-page bot guide"),
+        BotCommand("auction", "Card auction hub (Coming Soon)"),
+        BotCommand("betcard", "Card bidding (Coming Soon)"),
+        BotCommand("trade", "Card trade market (Coming Soon)"),
     ]
     try:
         await app.bot.set_my_commands(commands)
     except Exception as exc:
-        logger.warning("Could not register bot commands: %s", exc)
+        rt().log.warning("Could not set bot commands: %s", exc)
     if app.job_queue is not None:
-        app.job_queue.run_repeating(periodic_cleanup_job, interval=30.0, first=30.0)
-    logger.info("Aniverse Arena Bot is live (owners=%d).", len(SETTINGS.owner_ids))
+        app.job_queue.run_repeating(periodic_cleanup_job, interval=30.0, first=30.0, name="arena_cleanup")
+    rt().log.info("Aniverse Arena started (SQLite %s at %s)", sqlite3.sqlite_version, rt().settings.db_path)
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cancel auto-delete tasks and close MongoDB connections gracefully."""
-    await SESSIONS.auto_delete.shutdown()
-    DB.close()
-    logger.info("Aniverse Arena Bot shut down cleanly.")
+    """Cancel auto-delete tasks and close SQLite cleanly."""
+    await rt().sessions.auto_delete.shutdown()
+    await rt().db.close()
+    rt().log.info("Aniverse Arena shut down cleanly.")
 
 
-def build_application() -> Application:
-    """Wire all command, callback, message, and error handlers onto Application."""
+def build_application(settings: Settings | None = None) -> Application:
+    """Build and configure the async python-telegram-bot Application."""
+    global RT
+    cfg = settings or Settings.from_env()
+    log = configure_logging(cfg.log_level)
+    RT = BotRuntime(
+        settings=cfg,
+        db=SQLiteDatabase(cfg.db_path),
+        sessions=SessionStore(cooldown_sec=cfg.command_cooldown_sec),
+        log=log,
+    )
+
     app = (
         ApplicationBuilder()
-        .token(SETTINGS.bot_token)
+        .token(cfg.bot_token)
         .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
     )
 
-    command_map: dict[str, Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]] = {
-        "start": cmd_start,
-        "rank": cmd_rank,
-        "leaderboard": cmd_leaderboard,
-        "checkin": cmd_checkin,
-        "guide": cmd_guide,
-        "dice": cmd_dice,
-        "jackpot": cmd_jackpot,
-        "quiz": cmd_quiz,
-        "bid": cmd_bid,
-        "attack": cmd_attack,
-        "transfer": cmd_transfer,
-        "store": cmd_store,
-        "guild": cmd_guild,
-        "auction": cmd_auction,
-        "betcard": cmd_betcard,
-        "trade": cmd_trade,
-        "gift": cmd_gift,
-    }
-    for name, handler in command_map.items():
-        app.add_handler(CommandHandler(name, handler))
+    # Core & Economy commands + convenient aliases
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("rank", cmd_rank))
+    app.add_handler(CommandHandler(["bal", "wallet"], cmd_bal))
+    app.add_handler(CommandHandler("history", cmd_history))
+    app.add_handler(CommandHandler(["leaderboard", "lb", "top"], cmd_leaderboard))
+    app.add_handler(CommandHandler(["checkin", "daily"], cmd_checkin))
+    app.add_handler(CommandHandler("guide", cmd_guide))
 
+    # Games & PvP
+    app.add_handler(CommandHandler("dice", cmd_dice))
+    app.add_handler(CommandHandler("jackpot", cmd_jackpot))
+    app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("bid", cmd_bid))
+    app.add_handler(CommandHandler("attack", cmd_attack))
+
+    # Social, Store & Transfers
+    app.add_handler(CommandHandler("transfer", cmd_transfer))
+    app.add_handler(CommandHandler(["store", "shop"], cmd_store))
+    app.add_handler(CommandHandler("guild", cmd_guild))
+
+    # Coming soon hubs
+    app.add_handler(CommandHandler(["auction", "betcard", "trade"], cmd_coming_soon))
+
+    # Owner commands
+    app.add_handler(CommandHandler("gift", cmd_gift))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+
+    # Callbacks, group XP listener & error handler
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_group_text_xp))
     app.add_error_handler(global_error_handler)
@@ -3668,9 +3480,9 @@ def build_application() -> Application:
 
 
 def main() -> None:
-    """Run the bot with long polling."""
-    application = build_application()
-    application.run_polling(drop_pending_updates=True)
+    """Entrypoint launching Aniverse Arena via Telegram long polling."""
+    app = build_application()
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

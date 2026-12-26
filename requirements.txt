@@ -1,6 +1,5 @@
-# Aniverse Arena Telegram Bot — Python 3.11+
+# Aniverse Arena Telegram Bot — Python 3.11+ (Pure SQLite 3 — No MongoDB needed!)
+# sqlite3 is built right into Python's standard library.
 python-telegram-bot[job-queue]>=21.6,<23.0
-motor>=3.6.0,<4.0.0
-pymongo>=4.9.0,<5.0.0
 python-dotenv>=1.0.1,<2.0.0
 tzdata>=2024.2

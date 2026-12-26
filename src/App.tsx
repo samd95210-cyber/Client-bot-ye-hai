@@ -91,20 +91,21 @@ export default function App() {
       <main className="mx-auto max-w-6xl space-y-8 px-6 py-8">
         <section className="space-y-2">
           <h1 className="text-3xl font-bold tracking-tight text-white [text-wrap:balance]">
-            Aniverse Arena migrated to async Python 3.11
+            Aniverse Arena rebuilt on async Python 3.11 &amp; SQLite 3
           </h1>
           <p className="max-w-3xl text-sm leading-relaxed text-slate-400">
-            Single-file Telegram bot built with python-telegram-bot v21+ and Motor async MongoDB, preserving all 17
-            commands, game mechanics, IST resets, and Hindi/Hinglish copy with upgraded security and resilience.
+            Single-file Telegram bot powered by python-telegram-bot v21+ and stdlib SQLite 3 (WAL mode, ACID
+            transactions, foreign keys, and zero external database server) with 21 commands, streak rewards, and a
+            verified transaction ledger.
           </p>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-xs text-slate-500 tabular-nums">
             <span>python-telegram-bot v21+</span>
             <span aria-hidden="true">·</span>
-            <span>Motor async MongoDB</span>
+            <span>SQLite 3 (WAL + ACID)</span>
             <span aria-hidden="true">·</span>
-            <span>17 commands</span>
+            <span>21 commands + aliases</span>
             <span aria-hidden="true">·</span>
-            <span>15 anime cards</span>
+            <span>10 relational tables</span>
             <span aria-hidden="true">·</span>
             <span>30 quiz questions</span>
             <span aria-hidden="true">·</span>

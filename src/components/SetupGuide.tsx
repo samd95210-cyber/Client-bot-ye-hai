@@ -10,17 +10,17 @@ const STEPS = [
   },
   {
     title: '02. Create a Python 3.11+ virtual environment and install packages',
-    description: 'Install python-telegram-bot v21+, Motor (async MongoDB), python-dotenv, and tzdata for Asia/Kolkata IST resets.',
+    description: 'Install only python-telegram-bot v21+, python-dotenv, and tzdata. SQLite 3 is built straight into Python — zero database server or extra driver required.',
     code: `python3 -m venv .venv\nsource .venv/bin/activate   # Windows: .venv\\Scripts\\activate\npip install --upgrade pip\npip install -r requirements.txt`,
   },
   {
     title: '03. Configure environment variables',
-    description: 'Copy .env.bot.example to .env and enter your real BotFather token, MongoDB Atlas URI, and comma-separated Telegram numeric owner IDs.',
-    code: `cp .env.bot.example .env\n# Required:\nBOT_TOKEN=1234567890:AAH...\nMONGO_URI=mongodb+srv://user:pass@cluster.mongodb.net/aniverse_arena\nOWNER_ID=123456789`,
+    description: 'Copy .env.bot.example to .env and enter your BotFather token, local SQLite file path, and comma-separated Telegram numeric owner IDs.',
+    code: `cp .env.bot.example .env\n# Required:\nBOT_TOKEN=1234567890:AAH...\nDB_PATH=data/aniverse_arena.db\nOWNER_ID=123456789`,
   },
   {
     title: '04. Launch the bot',
-    description: 'Start long polling. Indexes are created automatically, anonymous group artifacts are cleaned, and all 16 Telegram menu commands are registered on startup.',
+    description: 'Start long polling. The SQLite 3 WAL schema (10 tables, foreign keys, CHECK constraints) is auto-created on first run. Owners can run /stats and /backup anytime.',
     code: `python3 aniverse_bot.py`,
   },
 ];
