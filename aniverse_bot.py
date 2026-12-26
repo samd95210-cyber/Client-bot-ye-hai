@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import os
 import random
@@ -76,20 +77,65 @@ RARITY_ORDER: tuple[str, ...] = ("Common", "Rare", "Epic", "Legendary", "Mythic"
 AUCTION_RARITIES: tuple[str, ...] = ("Rare", "Epic", "Legendary", "Mythic")
 FEATURED_TITLE_IDS: tuple[str, ...] = ("T10", "T09", "T01")
 
+# Optional animated/custom Telegram emoji IDs (override via CUSTOM_EMOJI_JSON env var).
+# Always falls back safely to sleek Unicode/geometric glyphs for universal rendering.
+DEFAULT_CUSTOM_EMOJI_IDS: dict[str, str] = {}
+try:
+    _RAW_EMOJI_MAP = json.loads(os.getenv("CUSTOM_EMOJI_JSON", "{}") or "{}")
+    CUSTOM_EMOJI_IDS: dict[str, str] = {
+        str(k): str(v) for k, v in _RAW_EMOJI_MAP.items() if str(v).isdigit()
+    } if isinstance(_RAW_EMOJI_MAP, dict) else dict(DEFAULT_CUSTOM_EMOJI_IDS)
+except ValueError:
+    CUSTOM_EMOJI_IDS = dict(DEFAULT_CUSTOM_EMOJI_IDS)
+
+
+def tg_emoji(key: str, fallback: str) -> str:
+    """Render a Telegram animated/custom emoji with a safe Unicode fallback."""
+    eid = CUSTOM_EMOJI_IDS.get(key)
+    if eid:
+        return f'<tg-emoji emoji-id="{html.escape(eid, quote=True)}">{html.escape(fallback)}</tg-emoji>'
+    return fallback
+
+
 RARITY_BADGE: dict[str, str] = {
-    "Common": "⚪ Common",
-    "Rare": "🔵 Rare",
-    "Epic": "🟣 Epic",
-    "Legendary": "🟠 Legendary",
-    "Mythic": "🔴 Mythic",
+    "Common": "◇ Common",
+    "Rare": "◆ Rare",
+    "Epic": "◈ Epic",
+    "Legendary": "✦ Legendary",
+    "Mythic": "♛ Mythic",
 }
 RARITY_SHORT: dict[str, str] = {
-    "Common": "⚪",
-    "Rare": "🔵",
-    "Epic": "🟣",
-    "Legendary": "🟠",
-    "Mythic": "🔴",
+    "Common": "◇",
+    "Rare": "◆",
+    "Epic": "◈",
+    "Legendary": "✦",
+    "Mythic": "♛",
 }
+
+FACTIONS: dict[str, dict[str, Any]] = {
+    "pirate": {
+        "key": "pirate",
+        "name": "Pirate",
+        "icon": "☠",
+        "motto": "Chase freedom, glory, and the highest bounty.",
+        "ranks": ("Rookie", "Swab", "Corsair", "Supernova", "Warlord", "Emperor", "Pirate King"),
+    },
+    "hunter": {
+        "key": "hunter",
+        "name": "Hunter",
+        "icon": "⟡",
+        "motto": "Track rare targets, claim bounties, master every guild contract.",
+        "ranks": ("Rookie", "Tracker", "Stalker", "Vanguard", "Ace", "Grand Hunter", "Monarch"),
+    },
+    "marine": {
+        "key": "marine",
+        "name": "Marine",
+        "icon": "⛨",
+        "motto": "Uphold order across the seas and crush rogue bosses.",
+        "ranks": ("Rookie", "Ensign", "Lieutenant", "Captain", "Commodore", "Admiral", "Fleet Admiral"),
+    },
+}
+FACTION_ORDER: tuple[str, ...] = ("pirate", "hunter", "marine")
 
 DURATION_PRESETS: dict[str, tuple[str, int]] = {
     "1h": ("1 Hour", 3600),
@@ -154,6 +200,9 @@ def configure_logging(level_name: str = "INFO") -> logging.Logger:
 # ============================================================================
 
 CONFIG: dict[str, Any] = {
+    "STARTING_BALANCE": 10_000,
+    "FACTION_SWITCH_PENALTY": 0.10,
+    "FACTION_SWITCH_COOLDOWN_SEC": 86_400,
     "CHECKIN_REWARD": 1_000,
     "CHECKIN_STREAK_STEP": 100,
     "CHECKIN_STREAK_CAP": 1_000,
@@ -162,16 +211,24 @@ CONFIG: dict[str, Any] = {
     "JACKPOT_DAILY_LIMIT": 10,
     "JACKPOT_WIN_3": 50_000,
     "JACKPOT_WIN_2": 20_000,
+    "SLOTS_DAILY_LIMIT": 15,
+    "SLOTS_MIN_BET": 1_000,
+    "ROULETTE_DAILY_LIMIT": 15,
+    "ROULETTE_MIN_BET": 1_000,
     "QUIZ_DAILY_LIMIT": 10,
     "QUIZ_MIN_BET": 1_000,
     "QUIZ_MULTIPLIERS": {"easy": 2, "medium": 3, "hard": 4},
     "BID_MIN_BET": 1_000,
     "BID_MAX_BET": 100_000,
     "BID_MODES": {
-        "easy": {"label": "SAFE", "icon": "🟢", "bombs": 1, "step_mult": 0.3},
-        "medium": {"label": "RISK", "icon": "🟡", "bombs": 2, "step_mult": 0.6},
-        "hard": {"label": "BLAZE", "icon": "🔴", "bombs": 3, "step_mult": 1.0},
+        "easy": {"label": "SAFE", "icon": "◇", "bombs": 1, "step_mult": 0.3},
+        "medium": {"label": "RISK", "icon": "◆", "bombs": 2, "step_mult": 0.6},
+        "hard": {"label": "BLAZE", "icon": "◈", "bombs": 3, "step_mult": 1.0},
     },
+    "HUNT_COOLDOWN_SEC": 300,
+    "LOST_COOLDOWN_SEC": 600,
+    "PONEGLYPH_COOLDOWN_SEC": 900,
+    "BOSS_COOLDOWN_SEC": 600,
     "ATTACK_DAILY_LIMIT": 10,
     "ATTACK_MIN_BAL": 5_000,
     "ATTACK_STEAL_PERCENT": 0.25,
@@ -188,8 +245,37 @@ CONFIG: dict[str, Any] = {
     "AUCTION_MIN_INCREMENT_PCT": 0.05,
     "AUCTION_MIN_INCREMENT_ABS": 500,
     "MSG_COOLDOWN_SEC": 5.0,
-    "XP": {"MSG": 10, "CHECKIN": 50, "GAME_PLAY": 20, "GAME_WIN": 40},
+    "XP": {"MSG": 10, "CHECKIN": 50, "GAME_PLAY": 20, "GAME_WIN": 40, "HUNT": 35, "LOST": 30, "BOSS": 45, "PONEGLYPH": 60},
 }
+
+WORDGRID_BANK: tuple[tuple[str, str], ...] = (
+    ("LUFFY", "Captain of the Straw Hat Pirates"),
+    ("ZORO", "Three-sword style master"),
+    ("SHANKS", "Red-haired Emperor of the sea"),
+    ("KONOHA", "Hidden Leaf Village"),
+    ("BANKAI", "Final release of a Zanpakuto"),
+    ("HUNTER", "Licensed beast & bounty seeker"),
+    ("MARINE", "Sea-faring force of order"),
+    ("BOUNTY", "Price posted on a Wanted poster"),
+    ("SUKUNA", "Infamous King of Curses"),
+    ("SWORD", "Forged steel blade of a ronin"),
+)
+
+PONEGLYPH_CIPHERS: tuple[dict[str, Any], ...] = (
+    {"glyph": "ᛟ ◈ ⟡ ✦", "prompt": "Which ancient seal matches the Sun Route?", "options": ("Dawn Crest", "Iron Anchor", "Frost Fang", "Void Bell"), "a": 0},
+    {"glyph": "⬡ ⛨ ⊹ ⌁", "prompt": "Which compass bearing points to the Grand Vault?", "options": ("West Reef", "True North Star", "Deep Trench", "Ash Isle"), "a": 1},
+    {"glyph": "✦ ♛ ◈ ⬡", "prompt": "Decode the Sovereign's final warning:", "options": ("Yield the Helm", "Drop Anchor", "Break the Chain", "Seal the Gate"), "a": 2},
+    {"glyph": "⟡ ⚔ ◇ ᛟ", "prompt": "Which blade oath unlocks the Hidden Chamber?", "options": ("Silent Tide", "Empty Scabbard", "Broken Crown", "Azure Oath"), "a": 3},
+)
+
+BOSS_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {"name": "Kaiju of the Abyss", "hp": 25_000, "icon": "ᛟ"},
+    {"name": "Obsidian Sea Emperor", "hp": 40_000, "icon": "♛"},
+    {"name": "Astral Leviathan", "hp": 55_000, "icon": "✦"},
+    {"name": "Crimson Dreadnought", "hp": 70_000, "icon": "⚔"},
+)
+
+SLOTS_REELS: tuple[str, ...] = ("✦", "◈", "⬡", "♛", "⚔", "⟡")
 
 DEFAULT_CARDS: tuple[dict[str, str], ...] = (
     {"card_id": "C01", "name": "Rookie Blade", "anime": "Arena Origins", "rarity": "Common", "desc": "Balanced starter blade forged for first battles."},
@@ -209,8 +295,8 @@ DEFAULT_CARDS: tuple[dict[str, str], ...] = (
     {"card_id": "M02", "name": "Astral Architect", "anime": "Infinite Loom", "rarity": "Mythic", "desc": "Weaves timelines into gleaming prism shards."},
 )
 
-JACKPOT_REELS: tuple[str, ...] = ("💎", "🔥", "⚔️", "👑", "⚡", "🌀", "🐉", "🌟")
-QUIZ_MODE_ICON: dict[str, str] = {"easy": "🟢", "medium": "🟡", "hard": "🔴"}
+JACKPOT_REELS: tuple[str, ...] = ("✦", "◈", "⚔", "♛", "⚡", "⟡", "⬡", "◆")
+QUIZ_MODE_ICON: dict[str, str] = {"easy": "◇", "medium": "◆", "hard": "◈"}
 
 QUIZ_BANK: dict[str, tuple[dict[str, Any], ...]] = {
     "easy": (
@@ -258,67 +344,73 @@ GUILD_TITLES: tuple[dict[str, Any], ...] = (
     {"id": "GT4", "name": "Celestial", "emoji": "🌟", "price": 5_000_000},
 )
 
-# 6 Store Categories (Titles, Avatar Frames, Auras, Artifacts, Passes, Mystery Crates)
+# PRISM STORE — 4 Focused PRD Categories (Titles, Frames, Auras, XP Boosters)
 STORE_CATEGORIES: dict[str, dict[str, str]] = {
-    "titles": {"icon": "👑", "title": "Titles", "subtitle": "Prestige badges shown on your profile card (auto-equipped)."},
-    "frames": {"icon": "🖼️", "title": "Avatar Frames", "subtitle": "Decorative borders rendered around your profile name."},
-    "auras": {"icon": "🌀", "title": "Auras", "subtitle": "Ambient energy tags displayed under your arena title."},
-    "artifacts": {"icon": "⚡", "title": "Artifacts", "subtitle": "Rare collector relics preserved in your vault."},
-    "passes": {"icon": "🎟️", "title": "Passes", "subtitle": "Prestige arena memberships and collector credentials."},
-    "crates": {"icon": "🎁", "title": "Mystery Crates", "subtitle": "Buy and open crates right here for coins & exclusive cards."},
+    "titles": {"icon": "♛", "title": "Titles", "subtitle": "Prestige titles displayed on your profile & Wanted Poster."},
+    "frames": {"icon": "▣", "title": "Frames", "subtitle": "Decorative borders rendered around your profile name."},
+    "auras": {"icon": "⟡", "title": "Auras", "subtitle": "Stylized aura energy badges worn under your rank."},
+    "boosters": {"icon": "⚡", "title": "Boosters", "subtitle": "Instant XP surges with confirmation before purchase."},
 }
 
 STORE_ITEMS: dict[str, tuple[dict[str, Any], ...]] = {
     "titles": (
-        {"id": "T01", "name": "Pirate King", "emoji": "🏴‍☠️", "tier": "Elite", "price": 1_000_000, "desc": "Ruler of uncharted seas and fearless attackers."},
-        {"id": "T02", "name": "Dragon Lord", "emoji": "🐉", "tier": "Elite", "price": 1_500_000, "desc": "Commands ancient skies and endless flame."},
-        {"id": "T03", "name": "Blade Hashira", "emoji": "⚔️", "tier": "Rare", "price": 2_500_000, "desc": "Master of swift strikes and flawless discipline."},
-        {"id": "T04", "name": "Soul Reaper", "emoji": "🗡️", "tier": "Rare", "price": 4_000_000, "desc": "Balances spirit and steel with zero tremor."},
-        {"id": "T05", "name": "Ascended Saiyan", "emoji": "🔥", "tier": "Epic", "price": 6_500_000, "desc": "Breaks every ceiling when stakes spike."},
-        {"id": "T06", "name": "Storm Sovereign", "emoji": "🌩️", "tier": "Epic", "price": 10_000_000, "desc": "Turns every clash into an electric spectacle."},
-        {"id": "T07", "name": "Grand Hokage", "emoji": "🧥", "tier": "Legend", "price": 16_000_000, "desc": "Trusted emblem of leadership across the arena."},
-        {"id": "T08", "name": "Astral Deity", "emoji": "✨", "tier": "Legend", "price": 25_000_000, "desc": "Shines above mortal ladders and vault records."},
-        {"id": "T09", "name": "Shadow Monarch", "emoji": "🌑", "tier": "Mythic", "price": 35_000_000, "desc": "Arises undefeated from every high-stakes clash."},
-        {"id": "T10", "name": "King of Curses", "emoji": "👑", "tier": "Mythic", "price": 50_000_000, "desc": "The apex emblem of Aniverse Arena."},
+        {"id": "T01", "name": "Pirate King", "emoji": "☠", "tier": "Elite", "price": 1_000_000, "desc": "Ruler of uncharted seas and fearless attackers."},
+        {"id": "T02", "name": "Dragon Lord", "emoji": "✦", "tier": "Elite", "price": 1_500_000, "desc": "Commands ancient skies and endless flame."},
+        {"id": "T03", "name": "Blade Hashira", "emoji": "⚔", "tier": "Rare", "price": 2_500_000, "desc": "Master of swift strikes and flawless discipline."},
+        {"id": "T04", "name": "Soul Reaper", "emoji": "⟡", "tier": "Rare", "price": 4_000_000, "desc": "Balances spirit and steel with zero tremor."},
+        {"id": "T05", "name": "Ascended Saiyan", "emoji": "◈", "tier": "Epic", "price": 6_500_000, "desc": "Breaks every ceiling when stakes spike."},
+        {"id": "T06", "name": "Storm Sovereign", "emoji": "⚡", "tier": "Epic", "price": 10_000_000, "desc": "Turns every clash into an electric spectacle."},
+        {"id": "T07", "name": "Grand Hokage", "emoji": "⛨", "tier": "Legend", "price": 16_000_000, "desc": "Trusted emblem of leadership across the arena."},
+        {"id": "T08", "name": "Astral Deity", "emoji": "✧", "tier": "Legend", "price": 25_000_000, "desc": "Shines above mortal ladders and vault records."},
+        {"id": "T09", "name": "Shadow Monarch", "emoji": "◆", "tier": "Mythic", "price": 35_000_000, "desc": "Arises undefeated from every high-stakes clash."},
+        {"id": "T10", "name": "King of Curses", "emoji": "♛", "tier": "Mythic", "price": 50_000_000, "desc": "The apex emblem of Aniverse Arena."},
     ),
     "frames": (
         {"id": "F01", "name": "Prism Edge", "emoji": "◇", "tier": "Rare", "price": 25_000, "wrap": ("◇", "◇"), "desc": "Clean crystalline brackets for your rank card."},
         {"id": "F02", "name": "Obsidian Gate", "emoji": "▣", "tier": "Epic", "price": 75_000, "wrap": ("⟦", "⟧"), "desc": "Heavy double-walled frame of forged obsidian."},
         {"id": "F03", "name": "Starlight Halo", "emoji": "✦", "tier": "Legend", "price": 200_000, "wrap": ("✦〔", "〕✦"), "desc": "Radiant twin-star crest around your name."},
-        {"id": "F04", "name": "Dragon Crest", "emoji": "🐉", "tier": "Mythic", "price": 500_000, "wrap": ("🐉《", "》🐉"), "desc": "Mythic scaled border for feared challengers."},
-        {"id": "F05", "name": "Crown Sanctum", "emoji": "👑", "tier": "Mythic", "price": 1_200_000, "wrap": ("👑〖", "〗👑"), "desc": "Royal sovereign border for top collectors."},
+        {"id": "F04", "name": "Dragon Crest", "emoji": "◆", "tier": "Mythic", "price": 500_000, "wrap": ("◆《", "》◆"), "desc": "Mythic scaled border for feared challengers."},
+        {"id": "F05", "name": "Crown Sanctum", "emoji": "♛", "tier": "Mythic", "price": 1_200_000, "wrap": ("♛〖", "〗♛"), "desc": "Royal sovereign border for top collectors."},
     ),
     "auras": (
-        {"id": "R01", "name": "Crimson Mist", "emoji": "🔴", "tier": "Rare", "price": 40_000, "desc": "Swirling scarlet haze around your profile stats."},
-        {"id": "R02", "name": "Azure Surge", "emoji": "🔵", "tier": "Rare", "price": 60_000, "desc": "Crisp electric-blue arc humming with focus."},
-        {"id": "R03", "name": "Violet Eclipse", "emoji": "🟣", "tier": "Epic", "price": 150_000, "desc": "Deep nebula halo worn by seasoned collectors."},
-        {"id": "R04", "name": "Solar Flare", "emoji": "🟠", "tier": "Legend", "price": 400_000, "desc": "Golden coronal blaze radiating peak prestige."},
-        {"id": "R05", "name": "Zero Void", "emoji": "⚫", "tier": "Mythic", "price": 1_000_000, "desc": "Silent event-horizon pulse of pure mastery."},
+        {"id": "R01", "name": "Crimson Mist", "emoji": "◈", "tier": "Rare", "price": 40_000, "desc": "Swirling scarlet haze around your profile stats."},
+        {"id": "R02", "name": "Azure Surge", "emoji": "⟡", "tier": "Rare", "price": 60_000, "desc": "Crisp electric-blue arc humming with focus."},
+        {"id": "R03", "name": "Violet Eclipse", "emoji": "✦", "tier": "Epic", "price": 150_000, "desc": "Deep nebula halo worn by seasoned collectors."},
+        {"id": "R04", "name": "Solar Flare", "emoji": "✧", "tier": "Legend", "price": 400_000, "desc": "Golden coronal blaze radiating peak prestige."},
+        {"id": "R05", "name": "Zero Void", "emoji": "⬡", "tier": "Mythic", "price": 1_000_000, "desc": "Silent event-horizon pulse of pure mastery."},
     ),
+    "boosters": (
+        {"id": "B01", "name": "100 XP Surge", "emoji": "⚡", "tier": "Tier I", "price": 2_000_000, "price_label": "20L", "xp_grant": 100, "desc": "Instant +100 XP boost applied straight to your level."},
+        {"id": "B02", "name": "300 XP Surge", "emoji": "✦", "tier": "Tier II", "price": 5_000_000, "price_label": "50L", "xp_grant": 300, "desc": "Instant +300 XP surge to leap ahead in rankings."},
+        {"id": "B03", "name": "500 XP Surge", "emoji": "♛", "tier": "Tier III", "price": 10_000_000, "price_label": "1Cr", "xp_grant": 500, "desc": "Maximum +500 XP overdrive for elite progression."},
+    ),
+    # Legacy catalog lookups for already-owned items displayed in /inv
     "artifacts": (
-        {"id": "A01", "name": "Chrono Compass", "emoji": "🧭", "tier": "Rare", "price": 50_000, "desc": "Points straight toward high-value auctions."},
-        {"id": "A02", "name": "Phoenix Feather", "emoji": "🪶", "tier": "Epic", "price": 180_000, "desc": "Warm ember relic treasured by veteran players."},
-        {"id": "A03", "name": "Aegis Sigil", "emoji": "🛡️", "tier": "Epic", "price": 300_000, "desc": "Engraved crest of an ancient arena champion."},
-        {"id": "A04", "name": "Infinity Dice", "emoji": "🎲", "tier": "Legend", "price": 850_000, "desc": "Collector die carved from polished meteor glass."},
-        {"id": "A05", "name": "Prism Core", "emoji": "💎", "tier": "Mythic", "price": 2_500_000, "desc": "Flawless heart crystal powering the vault."},
+        {"id": "A01", "name": "Chrono Compass", "emoji": "⟡", "tier": "Rare", "price": 50_000, "desc": "Points straight toward high-value auctions."},
+        {"id": "A02", "name": "Phoenix Feather", "emoji": "✦", "tier": "Epic", "price": 180_000, "desc": "Warm ember relic treasured by veteran players."},
+        {"id": "A03", "name": "Aegis Sigil", "emoji": "⛨", "tier": "Epic", "price": 300_000, "desc": "Engraved crest of an ancient arena champion."},
+        {"id": "A04", "name": "Infinity Dice", "emoji": "◈", "tier": "Legend", "price": 850_000, "desc": "Collector die carved from polished meteor glass."},
+        {"id": "A05", "name": "Prism Core", "emoji": "◆", "tier": "Mythic", "price": 2_500_000, "desc": "Flawless heart crystal powering the vault."},
     ),
     "passes": (
-        {"id": "P01", "name": "Collector Pass", "emoji": "🎫", "tier": "Rare", "price": 100_000, "desc": "Marks you as a verified card vault collector."},
-        {"id": "P02", "name": "Arena Seal", "emoji": "⚔️", "tier": "Epic", "price": 250_000, "desc": "Official arena license for veteran challengers."},
-        {"id": "P03", "name": "Auction VIP", "emoji": "🛎️", "tier": "Legend", "price": 750_000, "desc": "Front-row bidder badge in live auction halls."},
-        {"id": "P04", "name": "Founder Key", "emoji": "🗝️", "tier": "Mythic", "price": 3_000_000, "desc": "Timeless golden pass reserved for legends."},
+        {"id": "P01", "name": "Collector Pass", "emoji": "▣", "tier": "Rare", "price": 100_000, "desc": "Marks you as a verified card vault collector."},
+        {"id": "P02", "name": "Arena Seal", "emoji": "⚔", "tier": "Epic", "price": 250_000, "desc": "Official arena license for veteran challengers."},
+        {"id": "P03", "name": "Auction VIP", "emoji": "♛", "tier": "Legend", "price": 750_000, "desc": "Front-row bidder badge in live auction halls."},
+        {"id": "P04", "name": "Founder Key", "emoji": "ᛟ", "tier": "Mythic", "price": 3_000_000, "desc": "Timeless golden pass reserved for legends."},
     ),
     "crates": (
-        {"id": "K01", "name": "Bronze Crate", "emoji": "📦", "tier": "Crate", "price": 2_500, "desc": "Contains coins ($1k–$8k) or a Common/Rare card."},
-        {"id": "K02", "name": "Prism Crate", "emoji": "🧰", "tier": "Crate", "price": 15_000, "desc": "Contains coins ($8k–$45k) or a Rare/Epic card."},
-        {"id": "K03", "name": "Mythic Crate", "emoji": "🎁", "tier": "Crate", "price": 75_000, "desc": "High odds of Epic/Legendary/Mythic cards or $35k–$180k."},
+        {"id": "K01", "name": "Bronze Crate", "emoji": "▣", "tier": "Crate", "price": 2_500, "desc": "Contains bounty or a Common/Rare card."},
+        {"id": "K02", "name": "Prism Crate", "emoji": "◈", "tier": "Crate", "price": 15_000, "desc": "Contains bounty or a Rare/Epic card."},
+        {"id": "K03", "name": "Mythic Crate", "emoji": "♛", "tier": "Crate", "price": 75_000, "desc": "High odds of Epic/Legendary/Mythic cards."},
     ),
 }
 
 LEDGER_ICONS: dict[str, str] = {
-    "checkin": "🌅", "dice": "🎲", "jackpot": "🎰", "quiz": "🧠", "bid": "💣",
-    "attack": "⚔️", "transfer_in": "📥", "transfer_out": "📤", "store": "🛒",
-    "crate": "🎁", "guild": "🛡️", "gift": "🎀", "auction": "🔨",
+    "checkin": "✦", "dice": "◈", "jackpot": "♛", "quiz": "⟡", "bid": "◆",
+    "attack": "⚔", "transfer_in": "▸", "transfer_out": "◂", "store": "▣",
+    "booster": "⚡", "crate": "◇", "guild": "⛨", "gift": "✧", "auction": "ᛟ",
+    "hunt": "☠", "lost": "⌁", "boss": "⚔", "slots": "✦", "roulette": "◈",
+    "poneglyph": "ᛟ", "wordgrid": "⟡", "ttt": "▣", "faction": "⛨",
 }
 
 
@@ -494,6 +586,37 @@ def format_card_rarity(rarity: str) -> str:
     return RARITY_BADGE.get(rarity, rarity)
 
 
+def get_faction_info(faction_key: str | None) -> dict[str, Any]:
+    return FACTIONS.get(str(faction_key or "pirate").lower(), FACTIONS["pirate"])
+
+
+def get_faction_rank(faction_key: str | None, level: int) -> str:
+    ranks = get_faction_info(faction_key)["ranks"]
+    idx = min(len(ranks) - 1, max(0, (int(level) - 1) // 2))
+    return str(ranks[idx])
+
+
+def format_bounty(amount: int | float) -> str:
+    return f"฿{fmt(amount)}"
+
+
+def format_cooldown(seconds: float) -> str:
+    rem = max(0, int(round(seconds)))
+    if rem >= 3600:
+        return f"{rem // 3600}h {(rem % 3600) // 60}m"
+    if rem >= 60:
+        return f"{rem // 60}m {rem % 60}s"
+    return f"{rem}s"
+
+
+def find_any_item(item_id: str) -> tuple[str | None, dict[str, Any] | None]:
+    for cat_key, items in STORE_ITEMS.items():
+        for it in items:
+            if it["id"] == item_id:
+                return cat_key, it
+    return None, None
+
+
 # ============================================================================
 # 4. ASYNC SQLITE 3 ACID REPOSITORY LAYER (WAL + FK + CHECK CONSTRAINTS)
 # ============================================================================
@@ -503,26 +626,35 @@ CREATE TABLE IF NOT EXISTS users (
     telegram_id         TEXT PRIMARY KEY,
     name                TEXT NOT NULL DEFAULT 'Player',
     username            TEXT,
-    balance             INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    balance             INTEGER NOT NULL DEFAULT 10000 CHECK (balance >= 0),
     xp                  INTEGER NOT NULL DEFAULT 0 CHECK (xp >= 0),
+    faction             TEXT NOT NULL DEFAULT 'pirate',
+    faction_switched_at REAL NOT NULL DEFAULT 0,
     wins                INTEGER NOT NULL DEFAULT 0,
     losses              INTEGER NOT NULL DEFAULT 0,
     bid_wins            INTEGER NOT NULL DEFAULT 0,
     bid_losses          INTEGER NOT NULL DEFAULT 0,
     attack_wins         INTEGER NOT NULL DEFAULT 0,
     attack_losses       INTEGER NOT NULL DEFAULT 0,
+    boss_damage_total   INTEGER NOT NULL DEFAULT 0,
     equipped_title      TEXT,
     equipped_frame      TEXT,
     equipped_aura       TEXT,
     notify_opt_in       INTEGER NOT NULL DEFAULT 1,
     checkin_streak      INTEGER NOT NULL DEFAULT 0,
     last_checkin_date   TEXT,
+    last_hunt_at        REAL NOT NULL DEFAULT 0,
+    last_lost_at        REAL NOT NULL DEFAULT 0,
+    last_poneglyph_at   REAL NOT NULL DEFAULT 0,
+    last_boss_at        REAL NOT NULL DEFAULT 0,
     daily_date          TEXT NOT NULL DEFAULT '',
     daily_checked_in    INTEGER NOT NULL DEFAULT 0,
     daily_dice_used     INTEGER NOT NULL DEFAULT 0,
     daily_jackpot_used  INTEGER NOT NULL DEFAULT 0,
     daily_quiz_used     INTEGER NOT NULL DEFAULT 0,
     daily_attack_used   INTEGER NOT NULL DEFAULT 0,
+    daily_slots_used    INTEGER NOT NULL DEFAULT 0,
+    daily_roulette_used INTEGER NOT NULL DEFAULT 0,
     daily_msgs          INTEGER NOT NULL DEFAULT 0,
     weekly_key          TEXT NOT NULL DEFAULT '',
     weekly_msgs         INTEGER NOT NULL DEFAULT 0,
@@ -664,6 +796,26 @@ CREATE TABLE IF NOT EXISTS trades (
     status          TEXT NOT NULL DEFAULT 'coming_soon',
     created_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS boss_raids (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL,
+    icon            TEXT NOT NULL DEFAULT '♛',
+    max_hp          INTEGER NOT NULL CHECK (max_hp > 0),
+    current_hp      INTEGER NOT NULL CHECK (current_hp >= 0),
+    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'defeated')),
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS boss_hits (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    boss_id         INTEGER NOT NULL,
+    telegram_id     TEXT NOT NULL,
+    damage          INTEGER NOT NULL CHECK (damage > 0),
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (boss_id) REFERENCES boss_raids(id) ON DELETE CASCADE,
+    FOREIGN KEY (telegram_id) REFERENCES users(telegram_id) ON DELETE CASCADE
+);
 """
 
 
@@ -707,6 +859,22 @@ class SQLiteDatabase:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 10000;")
         conn.executescript(SCHEMA_SQL)
+        # Safe forward migrations for existing SQLite databases
+        existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        migrations = (
+            ("faction", "TEXT NOT NULL DEFAULT 'pirate'"),
+            ("faction_switched_at", "REAL NOT NULL DEFAULT 0"),
+            ("boss_damage_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_hunt_at", "REAL NOT NULL DEFAULT 0"),
+            ("last_lost_at", "REAL NOT NULL DEFAULT 0"),
+            ("last_poneglyph_at", "REAL NOT NULL DEFAULT 0"),
+            ("last_boss_at", "REAL NOT NULL DEFAULT 0"),
+            ("daily_slots_used", "INTEGER NOT NULL DEFAULT 0"),
+            ("daily_roulette_used", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col, ddl in migrations:
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
         conn.execute("INSERT OR IGNORE INTO global_state (key, int_value, text_value) VALUES ('vault', 0, '')")
         conn.execute(
             "INSERT OR IGNORE INTO global_state (key, int_value, text_value) VALUES ('auction_chat_id', 0, ?)",
@@ -722,6 +890,12 @@ class SQLiteDatabase:
                 VALUES (?, ?, ?, ?, NULL, ?, 'system', ?)
                 """,
                 (c["card_id"], c["name"], c["anime"], c["rarity"], c["desc"], ts),
+            )
+        if not conn.execute("SELECT 1 FROM boss_raids WHERE status = 'active' LIMIT 1").fetchone():
+            tpl = BOSS_TEMPLATES[0]
+            conn.execute(
+                "INSERT INTO boss_raids (name, icon, max_hp, current_hp, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+                (tpl["name"], tpl["icon"], tpl["hp"], tpl["hp"], ts),
             )
         self._conn = conn
 
@@ -778,7 +952,8 @@ class SQLiteDatabase:
         if row["daily_date"] != today:
             updates.extend([
                 "daily_date = ?", "daily_checked_in = 0", "daily_dice_used = 0",
-                "daily_jackpot_used = 0", "daily_quiz_used = 0", "daily_attack_used = 0", "daily_msgs = 0",
+                "daily_jackpot_used = 0", "daily_quiz_used = 0", "daily_attack_used = 0",
+                "daily_slots_used = 0", "daily_roulette_used = 0", "daily_msgs = 0",
             ])
             params.append(today)
         if row["weekly_key"] != this_week:
@@ -1008,28 +1183,48 @@ class SQLiteDatabase:
                 my_pos = (1 + int(conn.execute("SELECT COUNT(*) FROM users WHERE xp > ? AND telegram_id != ?", (caller[0], ANON_GROUP_ID)).fetchone()[0])) if caller else None
                 return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": int(caller[0]) if caller else 0, "vault": vault}
 
-            # Page 4: Top 3 players for each of the 3 main titles
-            sections: list[dict[str, Any]] = []
-            for tid_code in FEATURED_TITLE_IDS:
-                t_meta = find_store_item("titles", tid_code) or {"id": tid_code, "name": tid_code, "emoji": "👑"}
-                top_holders = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT u.telegram_id, u.name, u.balance
-                        FROM users u
-                        WHERE u.telegram_id != ?
-                          AND (u.equipped_title = ? OR EXISTS (
-                              SELECT 1 FROM user_titles ut WHERE ut.telegram_id = u.telegram_id AND ut.title_id = ?
-                          ))
-                        ORDER BY u.balance DESC
-                        LIMIT 3
-                        """,
-                        (ANON_GROUP_ID, tid_code, tid_code),
-                    ).fetchall()
-                ]
-                sections.append({"title": t_meta, "holders": top_holders})
-            return {"sections": sections, "total_users": total_users, "vault": vault}
+            if page == 4:
+                # Page 4: Top 3 players for each of the 3 main titles
+                sections: list[dict[str, Any]] = []
+                for tid_code in FEATURED_TITLE_IDS:
+                    t_meta = find_store_item("titles", tid_code) or {"id": tid_code, "name": tid_code, "emoji": "♛"}
+                    top_holders = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT u.telegram_id, u.name, u.balance
+                            FROM users u
+                            WHERE u.telegram_id != ?
+                              AND (u.equipped_title = ? OR EXISTS (
+                                  SELECT 1 FROM user_titles ut WHERE ut.telegram_id = u.telegram_id AND ut.title_id = ?
+                              ))
+                            ORDER BY u.balance DESC
+                            LIMIT 3
+                            """,
+                            (ANON_GROUP_ID, tid_code, tid_code),
+                        ).fetchall()
+                    ]
+                    sections.append({"title": t_meta, "holders": top_holders})
+                return {"sections": sections, "total_users": total_users, "vault": vault}
+
+            # Page 5: Boss Raid Damage Rankings
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT telegram_id, name, faction, boss_damage_total FROM users "
+                    "WHERE telegram_id != ? AND boss_damage_total > 0 "
+                    "ORDER BY boss_damage_total DESC LIMIT 10",
+                    (ANON_GROUP_ID,),
+                ).fetchall()
+            ]
+            caller = conn.execute("SELECT boss_damage_total FROM users WHERE telegram_id = ?", (caller_id,)).fetchone() if caller_id else None
+            my_dmg = int(caller[0]) if caller else 0
+            my_pos = (
+                1 + int(conn.execute("SELECT COUNT(*) FROM users WHERE boss_damage_total > ? AND telegram_id != ?", (my_dmg, ANON_GROUP_ID)).fetchone()[0])
+                if my_dmg > 0 else None
+            )
+            boss = conn.execute("SELECT * FROM boss_raids WHERE status = 'active' ORDER BY id DESC LIMIT 1").fetchone()
+            return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": my_dmg, "boss": dict(boss) if boss else None, "vault": vault}
 
     async def get_leaderboard(self, page: int, caller_id: str | None) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync_leaderboard, page, caller_id)
@@ -1932,6 +2127,7 @@ class SQLiteDatabase:
                 cards_cnt = int(conn.execute("SELECT COUNT(*) FROM card_catalog").fetchone()[0])
                 copies_cnt = int(conn.execute("SELECT COALESCE(SUM(quantity), 0) FROM user_cards").fetchone()[0])
                 open_auc = int(conn.execute("SELECT COUNT(*) FROM auctions WHERE status = 'open'").fetchone()[0])
+                total_bids = int(conn.execute("SELECT COUNT(*) FROM auction_bids").fetchone()[0])
                 admins_cnt = int(conn.execute("SELECT COUNT(*) FROM bot_admins").fetchone()[0])
                 vault = int(conn.execute("SELECT int_value FROM global_state WHERE key = 'vault'").fetchone()[0])
                 db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
@@ -1939,9 +2135,309 @@ class SQLiteDatabase:
                 if wal_path.exists():
                     db_bytes += wal_path.stat().st_size
                 return {
-                    "users": int(users_cnt), "total_balance": int(total_bal), "guilds": guilds_cnt,
-                    "txns": txns_cnt, "catalog_cards": cards_cnt, "owned_copies": copies_cnt,
-                    "open_auctions": open_auc, "admins": admins_cnt, "vault": vault, "db_bytes": db_bytes,
+                    "users": int(users_cnt), "total_balance": int(total_bal), "economy_total": int(total_bal),
+                    "guilds": guilds_cnt, "txns": txns_cnt, "transactions": txns_cnt,
+                    "catalog_cards": cards_cnt, "owned_copies": copies_cnt, "owned_cards": copies_cnt,
+                    "open_auctions": open_auc, "total_bids": total_bids, "admins": admins_cnt,
+                    "vault": vault, "db_bytes": db_bytes,
+                }
+
+        return await asyncio.to_thread(_run)
+
+    # --- PRD Extensions: Factions, Boosters, Unequip, Owner Auction Delete, New Games & Boss Raids ---
+
+    async def switch_faction(self, tid: str, target_faction: str) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+        if target_faction not in FACTIONS:
+            return "invalid", None, {}
+
+        def _run() -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if not row:
+                    return "missing", None, {}
+                if row["faction"] == target_faction:
+                    return "same", self._attach_relations(conn, row), {}
+                now = time.time()
+                rem = CONFIG["FACTION_SWITCH_COOLDOWN_SEC"] - (now - float(row["faction_switched_at"] or 0))
+                if rem > 0 and float(row["faction_switched_at"] or 0) > 0:
+                    return "cooldown", self._attach_relations(conn, row), {"remaining": rem}
+                penalty = int(row["balance"] * CONFIG["FACTION_SWITCH_PENALTY"])
+                ts = self._ts()
+                conn.execute(
+                    "UPDATE users SET faction = ?, balance = balance - ?, faction_switched_at = ?, updated_at = ? WHERE telegram_id = ?",
+                    (target_faction, penalty, now, ts, tid),
+                )
+                if penalty > 0:
+                    self._add_vault(conn, penalty)
+                    self._log_txn(conn, "faction", tid, -penalty, note=f"Switched faction to {FACTIONS[target_faction]['name']} (-10%)")
+                updated = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                return "ok", self._attach_relations(conn, updated), {"penalty": penalty}
+
+        return await asyncio.to_thread(_run)
+
+    async def unequip_cosmetic(self, tid: str, cat_key: str) -> dict[str, Any] | None:
+        col_map = {"titles": "equipped_title", "frames": "equipped_frame", "auras": "equipped_aura"}
+        col = col_map.get(cat_key)
+        if not col:
+            return None
+
+        def _run() -> dict[str, Any] | None:
+            with self._tx() as conn:
+                conn.execute(f"UPDATE users SET {col} = NULL, updated_at = ? WHERE telegram_id = ?", (self._ts(), tid))
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                return self._attach_relations(conn, row) if row else None
+
+        return await asyncio.to_thread(_run)
+
+    async def buy_booster(self, tid: str, item: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        def _run() -> tuple[str, dict[str, Any] | None]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if not row:
+                    return "missing", None
+                price = int(item["price"])
+                if row["balance"] < price:
+                    return "balance", self._attach_relations(conn, row)
+                xp_gain = int(item.get("xp_grant", 100))
+                conn.execute(
+                    "UPDATE users SET balance = balance - ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                    (price, xp_gain, self._ts(), tid),
+                )
+                self._add_vault(conn, price)
+                self._log_txn(conn, "booster", tid, -price, note=f"{item['name']} (+{xp_gain} XP)")
+                updated = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                return "ok", self._attach_relations(conn, updated)
+
+        return await asyncio.to_thread(_run)
+
+    async def delete_auction(self, auction_id: int) -> tuple[bool, dict[str, Any] | None]:
+        """Owner-only permanent auction deletion with atomic escrow refund."""
+        def _run() -> tuple[bool, dict[str, Any] | None]:
+            with self._tx() as conn:
+                auc = self._load_auction_joined(conn, auction_id)
+                if not auc:
+                    return False, None
+                if auc["status"] == "open" and auc.get("highest_bidder_id") and int(auc["current_bid"]) > 0:
+                    refund = int(auc["current_bid"])
+                    conn.execute(
+                        "UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?",
+                        (refund, self._ts(), auc["highest_bidder_id"]),
+                    )
+                    self._log_txn(conn, "auction", auc["highest_bidder_id"], refund, note=f"Deleted Lot #{auction_id} refund")
+                conn.execute("DELETE FROM auction_bids WHERE auction_id = ?", (int(auction_id),))
+                conn.execute("DELETE FROM auctions WHERE id = ?", (int(auction_id),))
+                return True, auc
+
+        return await asyncio.to_thread(_run)
+
+    async def run_hunt(self, tid: str) -> tuple[str, dict[str, Any]]:
+        def _run() -> tuple[str, dict[str, Any]]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if not row:
+                    return "missing", {}
+                now = time.time()
+                rem = CONFIG["HUNT_COOLDOWN_SEC"] - (now - float(row["last_hunt_at"] or 0))
+                if rem > 0 and float(row["last_hunt_at"] or 0) > 0:
+                    return "cooldown", {"remaining": rem}
+                reward = random.randint(1_500, 7_500)
+                xp_gain = CONFIG["XP"]["HUNT"]
+                dropped_card: dict[str, Any] | None = None
+                if random.random() < 0.22:
+                    cards = conn.execute("SELECT * FROM card_catalog WHERE rarity IN ('Common', 'Rare', 'Epic')").fetchall()
+                    if cards:
+                        dropped_card = dict(random.choice(cards))
+                        self._award_card_tx(conn, tid, dropped_card["card_id"], 1)
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, xp = xp + ?, last_hunt_at = ?, updated_at = ? WHERE telegram_id = ?",
+                    (reward, xp_gain, now, self._ts(), tid),
+                )
+                self._log_txn(conn, "hunt", tid, reward, note="Bounty hunt reward")
+                updated = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+                return "ok", {"reward": reward, "xp": xp_gain, "card": dropped_card, "balance": updated["balance"], "faction": updated["faction"]}
+
+        return await asyncio.to_thread(_run)
+
+    async def run_lost_expedition(self, tid: str) -> tuple[str, dict[str, Any]]:
+        def _run() -> tuple[str, dict[str, Any]]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if not row:
+                    return "missing", {}
+                now = time.time()
+                rem = CONFIG["LOST_COOLDOWN_SEC"] - (now - float(row["last_lost_at"] or 0))
+                if rem > 0 and float(row["last_lost_at"] or 0) > 0:
+                    return "cooldown", {"remaining": rem}
+                roll = random.random()
+                xp_gain = CONFIG["XP"]["LOST"]
+                card: dict[str, Any] | None = None
+                if roll < 0.20:
+                    loss = min(int(row["balance"]), random.randint(500, 2_500))
+                    delta = -loss
+                    event = "Sea storm battered your ship"
+                    if loss > 0:
+                        self._add_vault(conn, loss)
+                elif roll < 0.80:
+                    delta = random.randint(3_000, 14_000)
+                    event = "Uncovered a sunken bounty cache"
+                else:
+                    delta = random.randint(6_000, 18_000)
+                    event = "Discovered a hidden island relic"
+                    cards = conn.execute("SELECT * FROM card_catalog WHERE rarity IN ('Rare', 'Epic', 'Legendary')").fetchall()
+                    if cards:
+                        card = dict(random.choice(cards))
+                        self._award_card_tx(conn, tid, card["card_id"], 1)
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, xp = xp + ?, last_lost_at = ?, updated_at = ? WHERE telegram_id = ?",
+                    (delta, xp_gain, now, self._ts(), tid),
+                )
+                self._log_txn(conn, "lost", tid, delta, note=event)
+                updated = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+                return "ok", {"event": event, "delta": delta, "xp": xp_gain, "card": card, "balance": updated["balance"]}
+
+        return await asyncio.to_thread(_run)
+
+    async def check_poneglyph_ready(self, tid: str) -> float:
+        def _run() -> float:
+            with self._lock:
+                row = self._require_conn().execute("SELECT last_poneglyph_at FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if not row or not row[0]:
+                    return 0.0
+                return max(0.0, CONFIG["PONEGLYPH_COOLDOWN_SEC"] - (time.time() - float(row[0])))
+
+        return await asyncio.to_thread(_run)
+
+    async def settle_poneglyph(self, tid: str, is_right: bool) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            now = time.time()
+            reward = random.randint(6_000, 16_000) if is_right else 0
+            xp_gain = CONFIG["XP"]["PONEGLYPH"] if is_right else CONFIG["XP"]["GAME_PLAY"]
+            with self._tx() as conn:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, xp = xp + ?, last_poneglyph_at = ?, updated_at = ? WHERE telegram_id = ?",
+                    (reward, xp_gain, now, self._ts(), tid),
+                )
+                if reward > 0:
+                    self._log_txn(conn, "poneglyph", tid, reward, note="Decoded Poneglyph seal")
+                u = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+                return {"reward": reward, "xp": xp_gain, "balance": u["balance"]}
+
+        return await asyncio.to_thread(_run)
+
+    async def try_start_daily_wager(self, tid: str, col: str, limit: int, amount: int) -> tuple[str, dict[str, Any]]:
+        if col not in ("daily_slots_used", "daily_roulette_used"):
+            raise ValueError("Invalid wager column")
+
+        def _run() -> tuple[str, dict[str, Any]]:
+            with self._tx() as conn:
+                row = self._hydrate_rollover(conn, tid, get_today_ist(), get_week_key_ist())
+                if row[col] >= limit:
+                    return "limit", dict(row)
+                if row["balance"] < amount:
+                    return "balance", dict(row)
+                conn.execute(f"UPDATE users SET balance = balance - ?, {col} = {col} + 1, updated_at = ? WHERE telegram_id = ?", (amount, self._ts(), tid))
+                return "ok", dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
+
+    async def settle_simple_wager(self, tid: str, kind: str, bet: int, payout: int, note: str) -> dict[str, Any]:
+        won = payout > bet
+        xp_gain = CONFIG["XP"]["GAME_WIN"] if won else CONFIG["XP"]["GAME_PLAY"]
+
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                if payout > 0:
+                    conn.execute(
+                        "UPDATE users SET balance = balance + ?, wins = wins + ?, losses = losses + ?, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                        (payout, 1 if won else 0, 0 if won else 1, xp_gain, self._ts(), tid),
+                    )
+                    if payout != bet:
+                        self._log_txn(conn, kind, tid, payout - bet, note=note)
+                else:
+                    conn.execute(
+                        "UPDATE users SET losses = losses + 1, xp = xp + ?, updated_at = ? WHERE telegram_id = ?",
+                        (xp_gain, self._ts(), tid),
+                    )
+                    self._add_vault(conn, bet)
+                    self._log_txn(conn, kind, tid, -bet, note=note)
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
+
+    async def grant_minigame_reward(self, tid: str, kind: str, reward: int, xp_gain: int, note: str) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, xp = xp + ?, wins = wins + 1, updated_at = ? WHERE telegram_id = ?",
+                    (reward, xp_gain, self._ts(), tid),
+                )
+                if reward > 0:
+                    self._log_txn(conn, kind, tid, reward, note=note)
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
+
+    async def get_active_boss(self) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM boss_raids WHERE status = 'active' ORDER BY id DESC LIMIT 1").fetchone()
+                if not row:
+                    tpl = random.choice(BOSS_TEMPLATES)
+                    cur = conn.execute(
+                        "INSERT INTO boss_raids (name, icon, max_hp, current_hp, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+                        (tpl["name"], tpl["icon"], tpl["hp"], tpl["hp"], self._ts()),
+                    )
+                    row = conn.execute("SELECT * FROM boss_raids WHERE id = ?", (cur.lastrowid,)).fetchone()
+                return dict(row)
+
+        return await asyncio.to_thread(_run)
+
+    async def strike_boss(self, tid: str) -> tuple[str, dict[str, Any]]:
+        def _run() -> tuple[str, dict[str, Any]]:
+            with self._tx() as conn:
+                u = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if not u:
+                    return "missing", {}
+                now = time.time()
+                rem = CONFIG["BOSS_COOLDOWN_SEC"] - (now - float(u["last_boss_at"] or 0))
+                if rem > 0 and float(u["last_boss_at"] or 0) > 0:
+                    return "cooldown", {"remaining": rem}
+                boss = conn.execute("SELECT * FROM boss_raids WHERE status = 'active' ORDER BY id DESC LIMIT 1").fetchone()
+                if not boss:
+                    tpl = random.choice(BOSS_TEMPLATES)
+                    cur = conn.execute(
+                        "INSERT INTO boss_raids (name, icon, max_hp, current_hp, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+                        (tpl["name"], tpl["icon"], tpl["hp"], tpl["hp"], self._ts()),
+                    )
+                    boss = conn.execute("SELECT * FROM boss_raids WHERE id = ?", (cur.lastrowid,)).fetchone()
+                lv = get_level_info(u["xp"])["level"]
+                dmg = random.randint(450, 1_400) + lv * 120
+                new_hp = max(0, int(boss["current_hp"]) - dmg)
+                defeated = new_hp == 0
+                reward = (15_000 if defeated else 0) + max(1_000, dmg // 2)
+                xp_gain = CONFIG["XP"]["BOSS"] + (80 if defeated else 0)
+                conn.execute("INSERT INTO boss_hits (boss_id, telegram_id, damage, created_at) VALUES (?, ?, ?, ?)", (boss["id"], tid, dmg, self._ts()))
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, xp = xp + ?, boss_damage_total = boss_damage_total + ?, last_boss_at = ?, updated_at = ? WHERE telegram_id = ?",
+                    (reward, xp_gain, dmg, now, self._ts(), tid),
+                )
+                self._log_txn(conn, "boss", tid, reward, note=f"Boss strike ({dmg} DMG)" + (" · KO!" if defeated else ""))
+                next_boss = None
+                if defeated:
+                    conn.execute("UPDATE boss_raids SET current_hp = 0, status = 'defeated' WHERE id = ?", (boss["id"],))
+                    tpl = random.choice(BOSS_TEMPLATES)
+                    cur = conn.execute(
+                        "INSERT INTO boss_raids (name, icon, max_hp, current_hp, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+                        (tpl["name"], tpl["icon"], tpl["hp"], tpl["hp"], self._ts()),
+                    )
+                    next_boss = dict(conn.execute("SELECT * FROM boss_raids WHERE id = ?", (cur.lastrowid,)).fetchone())
+                else:
+                    conn.execute("UPDATE boss_raids SET current_hp = ? WHERE id = ?", (new_hp, boss["id"]))
+                updated_u = dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+                return "ok", {
+                    "boss_name": boss["name"], "dmg": dmg, "reward": reward, "xp": xp_gain,
+                    "defeated": defeated, "new_hp": new_hp, "max_hp": boss["max_hp"],
+                    "next_boss": next_boss, "balance": updated_u["balance"], "total_dmg": updated_u["boss_damage_total"],
                 }
 
         return await asyncio.to_thread(_run)
@@ -2005,6 +2501,9 @@ class SessionStore:
     active_mines: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_attacks: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_quizzes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_ttt: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_wordgrids: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_poneglyphs: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_transfers: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_guild_invites: dict[str, dict[str, Any]] = field(default_factory=dict)
     auction_wizards: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -2231,28 +2730,37 @@ def format_auction_caption(auc: dict[str, Any], *, closed_reason: str | None = N
     return "\n".join(lines)
 
 
-def build_auction_markup(auc: dict[str, Any], *, show_back: bool = True, is_manager: bool = False) -> InlineKeyboardMarkup:
+def build_auction_markup(
+    auc: dict[str, Any],
+    *,
+    show_back: bool = True,
+    is_manager: bool = False,
+    is_owner: bool = False,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if auc["status"] == "open":
         next_min = calc_next_min_bid(int(auc["current_bid"]), int(auc["starting_bid"]), int(auc["bid_count"]))
         step_10 = max(next_min + 500, int(round(next_min * 1.10 / 100) * 100))
         step_25 = max(step_10 + 500, int(round(next_min * 1.25 / 100) * 100))
         rows.append([
-            btn(f"🟢 Bid ${fmt(next_min)}", f"auc_bid_{auc['id']}_{next_min}"),
-            btn(f"🔵 Bid ${fmt(step_10)}", f"auc_bid_{auc['id']}_{step_10}"),
+            btn(f"▸ Bid ฿{fmt(next_min)}", f"auc_bid_{auc['id']}_{next_min}"),
+            btn(f"◆ Bid ฿{fmt(step_10)}", f"auc_bid_{auc['id']}_{step_10}"),
         ])
         rows.append([
-            btn(f"🟣 Jump ${fmt(step_25)}", f"auc_bid_{auc['id']}_{step_25}"),
-            btn("🟡 Custom Bid", f"auc_cust_{auc['id']}"),
+            btn(f"◈ Jump ฿{fmt(step_25)}", f"auc_bid_{auc['id']}_{step_25}"),
+            btn("⟡ Custom Bid", f"auc_cust_{auc['id']}"),
         ])
         rows.append([btn("↻ Refresh Lot", f"auc_view_{auc['id']}")])
         if is_manager:
             rows.append([
-                btn("🟢 Close & Award", f"auc_close_{auc['id']}"),
-                btn("🔴 Cancel Lot", f"auc_cancel_{auc['id']}"),
+                btn("✦ Close & Award", f"auc_close_{auc['id']}"),
+                btn("✕ Cancel Lot", f"auc_cancel_{auc['id']}"),
             ])
+    # Strictly Owner-Only Auction Delete button — admins must NEVER see or invoke this
+    if is_owner:
+        rows.append([btn("☠ Delete Lot (Owner)", f"auc_del_{auc['id']}")])
     if show_back:
-        rows.append([btn("‹ Auctions", "act_auction"), btn("⌂ Menu", "act_home")])
+        rows.append([btn("‹ Auctions", "act_auction"), btn("< MENU >", "act_home")])
     return kb(rows)
 
 
@@ -2394,44 +2902,48 @@ async def cleanup_expired_transfers(app: Application) -> None:
 # ============================================================================
 
 async def build_home_view(user: dict[str, Any], bot_username: str | None) -> tuple[str, InlineKeyboardMarkup]:
-    """Main /start dashboard — NO quests, NO forced photo, Guild button included."""
+    """Main /start & /menu dashboard — button-driven, Guild included, Faction & Wanted ready."""
     snap = await rt().db.get_rank_snapshot(user["telegram_id"])
     lv = get_level_info(snap["xp"])
+    fac = get_faction_info(snap.get("faction"))
+    f_rank = get_faction_rank(snap.get("faction"), lv["level"])
     open_cnt = len(await rt().db.get_open_auctions(limit=20))
     guild_lbl = f"{snap['guild_emoji']} {snap['guild_name']}" if snap.get("guild_name") else "None"
+    emblem = tg_emoji("brand", "⬡")
     text = (
-        f"{header('⬡', 'Aniverse Arena')}\n{TOP_BAR}\n"
-        f"Welcome back, <b>{esc(snap['name'])}</b>.\n"
+        f"{header(emblem, 'Aniverse Arena')}\n{TOP_BAR}\n"
+        f"Welcome aboard, <b>{esc(snap['name'])}</b>.\n"
+        f"├─ Faction · {fac['icon']} <b>{fac['name']}</b> · <i>{f_rank}</i>\n"
         f"├─ Level   · Lv.{lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
-        f"├─ Balance · <code>${fmt(snap['balance'])}</code>  ·  Rank #{snap['global_pos']}\n"
-        f"├─ Guild   · {esc(guild_lbl)}\n"
+        f"├─ Bounty  · <code>{format_bounty(snap['balance'])}</code>  ·  Rank #{snap['global_pos']}\n"
+        f"├─ Crew    · {esc(guild_lbl)}\n"
         f"├─ Cards   · <code>{snap['card_unique']}</code> unique ({snap['card_total']} total)\n"
-        f"├─ Streak  · 🔥 <code>{snap['checkin_streak']}</code> day(s)\n"
-        f"└─ Record  · {snap['wins']}W / {snap['losses']}L\n"
+        f"└─ Record  · {snap['wins']}W / {snap['losses']}L  ·  Streak <code>{snap['checkin_streak']}d</code>\n"
         f"{MID_BAR}\n"
-        "▸ <b>Quick Commands</b>\n"
-        "<code>/checkin</code> · <code>/bal</code> · <code>/cards</code> · <code>/guild</code>\n"
-        "<code>/auction</code> · <code>/store</code> · <code>/history</code> · <code>/rank</code>\n"
-        "<code>/dice</code> · <code>/jackpot</code> · <code>/quiz</code> · <code>/bid</code> · <code>/attack</code>"
+        "<i>Use the inline buttons below — no manual arguments required.</i>"
     )
     rows: list[list[InlineKeyboardButton]] = [
-        [btn("🔵 Profile", "act_rank"), btn("🟣 My Cards", "act_cards_ALL_0")],
-        [btn("🟢 Check-in", "act_checkin"), btn("🛡️ Guild", "act_guild")],
-        [btn(f"🟠 Auctions ({open_cnt})", "act_auction"), btn("🛍️ Store", "act_store")],
-        [btn("💰 Wallet", "act_bal"), btn("🏆 Rankings", "act_lb")],
-        [btn("📖 Guide", "act_guide"), btn(f"🔔 Alerts: {'ON' if snap['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
+        [btn("◆ Profile", "act_rank"), btn("☠ Wanted Poster", "act_wanted")],
+        [btn("⛨ Guild / Crew", "act_guild"), btn("◈ Prism Store", "act_store")],
+        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip Gear", "act_equip")],
+        [btn("⚔ Games & Boss", "act_games"), btn(f"ᛟ Auctions ({open_cnt})", "act_auction")],
+        [btn("✦ Check-in", "act_checkin"), btn("⇄ Switch Faction", "act_switch")],
+        [btn("◇ Stats / Wallet", "act_bal"), btn("♛ Rankings", "act_lb")],
+        [btn("▤ Guide", "act_guide"), btn(f"⌁ Alerts: {'ON' if snap['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
     ]
     if await has_perm(user["telegram_id"], "auction") or rt().settings.is_owner(user["telegram_id"]):
-        rows.append([btn("⚙️ Admin Panel", "adm_home")])
+        rows.append([btn("⚙ Admin Panel", "adm_home")])
     if bot_username:
         rows.append([InlineKeyboardButton("+ Add to Group", url=f"https://t.me/{bot_username}?startgroup=true")])
     return text, kb(rows)
 
 
 async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Profile card with exact requested field order & NO XP boost/charms."""
+    """Profile card displaying exact requested order + Faction/Wanted integration."""
     u = await rt().db.get_rank_snapshot(tid)
     lv = get_level_info(u["xp"])
+    fac = get_faction_info(u.get("faction"))
+    f_rank = get_faction_rank(u.get("faction"), lv["level"])
     uname = f"@{esc(u['username'])}" if u.get("username") else "Not set"
     t_rank = f"Rank #{u['today_rank']}" if u["today_rank"] else "Unranked"
     w_rank = f"Rank #{u['weekly_rank']}" if u["weekly_rank"] else "Unranked"
@@ -2441,11 +2953,13 @@ async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"{wrap_frame(u['name'], u.get('equipped_frame'))}\n{TOP_BAR}\n"
         f"├─ Username   · {uname}\n"
         f"├─ Title      · {esc(get_display_title(u.get('equipped_title')))}\n"
+        f"├─ Faction    · {fac['icon']} <b>{fac['name']}</b> · <i>{f_rank}</i>\n"
+        f"├─ Aura       · {esc(get_display_aura(u.get('equipped_aura')))}\n"
         f"├─ World Rank · #{u['global_pos']} / {u['total_users']}\n"
         f"└─ Guild      · {guild_val}\n{MID_BAR}\n"
-        f"├─ Balance    · <code>${fmt(u['balance'])}</code>\n"
+        f"├─ Balance    · <code>{format_bounty(u['balance'])}</code>\n"
         f"├─ Cards      · <code>{u['card_unique']}</code> unique · <code>{u['card_total']}</code> total\n"
-        f"├─ Streak     · 🔥 <code>{u['checkin_streak']}</code> day(s)\n"
+        f"├─ Streak     · ✦ <code>{u['checkin_streak']}</code> day(s)\n"
         f"├─ Mines      · {format_win_rate(u['bid_wins'], u['bid_losses'])}\n"
         f"└─ Attack     · {format_win_rate(u['attack_wins'], u['attack_losses'])}\n{MID_BAR}\n"
         f"▸ Level <b>Lv.{lv['level']}</b> <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
@@ -2455,11 +2969,82 @@ async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"<i>Aniverse Arena · SQLite 3 Live Profile</i>"
     )
     markup = kb([
-        [btn(f"🟣 My Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("📜 Ledger", "act_history")],
-        [btn("🛍️ Store", "act_store"), btn("↻ Refresh", f"ref_rank_{tid}")],
-        back_row("act_home"),
+        [btn(f"◈ My Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("☠ Wanted Poster", "act_wanted")],
+        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip Gear", "act_equip")],
+        [btn("◈ Prism Store", "act_store"), btn("↻ Refresh", f"ref_rank_{tid}")],
+        back_row("act_home", "< MENU >"),
     ])
     return text, markup
+
+
+async def build_wanted_poster_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
+    """One Piece–inspired Wanted Poster displaying Bounty, Faction & Rank."""
+    u = await rt().db.get_rank_snapshot(tid)
+    lv = get_level_info(u["xp"])
+    fac = get_faction_info(u.get("faction"))
+    f_rank = get_faction_rank(u.get("faction"), lv["level"])
+    guild_val = f"{u['guild_emoji']} {u['guild_name']}" if u.get("guild_name") else "Solo Rogue"
+    text = (
+        "╔══════════════════════╗\n"
+        "║   ✦  <b>W A N T E D</b>  ✦   ║\n"
+        "║     <i>DEAD OR ALIVE</i>    ║\n"
+        "╠══════════════════════╣\n"
+        f"  {wrap_frame(u['name'], u.get('equipped_frame'))}\n"
+        f"  {fac['icon']} <b>{fac['name'].upper()}</b> · {esc(f_rank)}\n"
+        f"  Title · {esc(get_display_title(u.get('equipped_title')))}\n"
+        f"  Crew  · {esc(guild_val)}\n"
+        "╠══════════════════════╣\n"
+        f"  <b>BOUNTY</b>  <code>{format_bounty(u['balance'])}</code>\n"
+        f"  Lv.{lv['level']} · #{u['global_pos']} Global · {u['wins']}W/{u['losses']}L\n"
+        f"  Boss DMG · <code>{fmt(u.get('boss_damage_total', 0))}</code>\n"
+        "╚══════════════════════╝"
+    )
+    return text, kb([
+        [btn("◆ Profile", "act_rank"), btn(f"◈ My Cards ({u['card_total']})", "act_cards_ALL_0")],
+        [btn("⇄ Switch Faction", "act_switch"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_faction_switch_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    cur = get_faction_info(u.get("faction"))
+    now = time.time()
+    last_sw = float(u.get("faction_switched_at") or 0)
+    rem = max(0.0, CONFIG["FACTION_SWITCH_COOLDOWN_SEC"] - (now - last_sw)) if last_sw > 0 else 0.0
+    cd_txt = f"<code>{format_cooldown(rem)}</code> left" if rem > 0 else "<b>Ready</b>"
+    penalty = int(u["balance"] * CONFIG["FACTION_SWITCH_PENALTY"])
+    blocks = [
+        f"{FACTIONS[k]['icon']} <b>{FACTIONS[k]['name']}</b>{' (CURRENT)' if k == cur['key'] else ''}\n   <i>{FACTIONS[k]['motto']}</i>"
+        for k in FACTION_ORDER
+    ]
+    text = (
+        f"{header('⇄', 'Faction Allegiance')}\n{TOP_BAR}\n"
+        f"├─ Current  · {cur['icon']} <b>{cur['name']}</b>\n"
+        f"├─ Bounty   · <code>{format_bounty(u['balance'])}</code>\n"
+        f"├─ Penalty  · <b>-10%</b> (<code>-{format_bounty(penalty)}</code>)\n"
+        f"└─ Cooldown · {cd_txt} (24h)\n{MID_BAR}\n" + "\n\n".join(blocks)
+    )
+    rows = [[btn(f"{FACTIONS[k]['icon']} Choose {FACTIONS[k]['name']}", f"sw_sel_{k}")] for k in FACTION_ORDER if k != cur["key"]]
+    rows.append(back_row("act_home", "< BACK >"))
+    return text, kb(rows)
+
+
+def build_faction_confirm_view(u: dict[str, Any], target_key: str) -> tuple[str, InlineKeyboardMarkup]:
+    cur = get_faction_info(u.get("faction"))
+    nxt = get_faction_info(target_key)
+    penalty = int(u["balance"] * CONFIG["FACTION_SWITCH_PENALTY"])
+    after_bal = max(0, int(u["balance"]) - penalty)
+    text = (
+        f"{header('⚠', 'Confirm Faction Switch')}\n{TOP_BAR}\n"
+        f"Switching: {cur['icon']} <b>{cur['name']}</b>  →  {nxt['icon']} <b>{nxt['name']}</b>\n{MID_BAR}\n"
+        f"├─ Penalty (10%) · <code>-{format_bounty(penalty)}</code>\n"
+        f"├─ After Switch  · <code>{format_bounty(after_bal)}</code>\n"
+        f"└─ Cooldown      · <b>24 hours</b>\n{MID_BAR}\n"
+        "<i>Are you certain you want to abandon your current banner?</i>"
+    )
+    return text, kb([
+        [btn(f"✦ Confirm {nxt['name']}", f"sw_cfm_{target_key}")],
+        [btn("✕ Cancel", "act_switch"), btn("< MENU >", "act_home")],
+    ])
 
 
 async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -2576,22 +3161,21 @@ async def build_auction_hub_view(user_id: str) -> tuple[str, InlineKeyboardMarku
 
 
 def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """6-Section Store: Titles, Frames, Auras, Artifacts, Passes, Mystery Crates."""
-    inv = u.get("inventory", {})
-    crate_cnt = sum(inv.get(cid, 0) for cid in ("K01", "K02", "K03"))
+    """PRISM STORE — 4 focused PRD categories: Titles, Frames, Auras, Boosters."""
+    lv = get_level_info(u.get("xp", 0))
     text = (
-        f"{header('🛍️', 'Prism Store')}\n{TOP_BAR}\n"
-        f"├─ Balance · <code>${fmt(u['balance'])}</code>\n"
-        f"├─ Title   · {esc(get_display_title(u.get('equipped_title')))}\n"
-        f"├─ Aura    · {esc(get_display_aura(u.get('equipped_aura')))}\n"
-        f"└─ Crates  · <code>{crate_cnt}</code> unopened\n{MID_BAR}\n"
-        "<i>Choose a category to browse:</i>"
+        f"{header('◈', 'Prism Store')}\n{TOP_BAR}\n"
+        f"├─ Bounty · <code>{format_bounty(u['balance'])}</code>\n"
+        f"├─ Level  · Lv.{lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
+        f"├─ Title  · {esc(get_display_title(u.get('equipped_title')))}\n"
+        f"└─ Aura   · {esc(get_display_aura(u.get('equipped_aura')))}\n{MID_BAR}\n"
+        "<i>Select one of the 4 core store categories:</i>"
     )
     return text, kb([
-        [btn("👑 Titles (10)", "st_cat_titles"), btn("🖼️ Avatar Frames (5)", "st_cat_frames")],
-        [btn("🌀 Auras (5)", "st_cat_auras"), btn("⚡ Artifacts (5)", "st_cat_artifacts")],
-        [btn("🎟️ Passes (4)", "st_cat_passes"), btn("🎁 Mystery Crates (3)", "st_cat_crates")],
-        [btn("🔵 Profile", "act_rank"), btn("‹ Menu", "act_home")],
+        [btn("♛ Titles (10)", "st_cat_titles"), btn("▣ Frames (5)", "st_cat_frames")],
+        [btn("⟡ Auras (5)", "st_cat_auras"), btn("⚡ Boosters (3)", "st_cat_boosters")],
+        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")],
+        [btn("< MENU >", "act_home")],
     ])
 
 
@@ -2604,19 +3188,18 @@ def build_store_cat_view(cat_key: str, u: dict[str, Any]) -> tuple[str, InlineKe
     for it in items:
         iid = it["id"]
         if cat_key == "titles":
-            tag = "EQUIPPED" if u.get("equipped_title") == iid else ("OWNED" if iid in owned_titles else f"${fmt(it['price'])}")
+            tag = "ACTIVE" if u.get("equipped_title") == iid else ("OWNED" if iid in owned_titles else format_bounty(it["price"]))
         elif cat_key == "frames":
-            tag = "EQUIPPED" if u.get("equipped_frame") == iid else ("OWNED" if inv.get(iid, 0) > 0 else f"${fmt(it['price'])}")
+            tag = "ACTIVE" if u.get("equipped_frame") == iid else ("OWNED" if inv.get(iid, 0) > 0 else format_bounty(it["price"]))
         elif cat_key == "auras":
-            tag = "EQUIPPED" if u.get("equipped_aura") == iid else ("OWNED" if inv.get(iid, 0) > 0 else f"${fmt(it['price'])}")
-        elif cat_key == "crates":
-            cnt = inv.get(iid, 0)
-            tag = f"x{cnt} | ${fmt(it['price'])}" if cnt > 0 else f"${fmt(it['price'])}"
+            tag = "ACTIVE" if u.get("equipped_aura") == iid else ("OWNED" if inv.get(iid, 0) > 0 else format_bounty(it["price"]))
+        elif cat_key == "boosters":
+            tag = f"+{it['xp_grant']} XP · {it.get('price_label', format_bounty(it['price']))}"
         else:
-            tag = "OWNED" if inv.get(iid, 0) > 0 else f"${fmt(it['price'])}"
+            tag = "OWNED" if inv.get(iid, 0) > 0 else format_bounty(it["price"])
         rows.append([btn(f"{it['emoji']} {it['name']} — {tag}", f"st_itm_{cat_key}_{iid}")])
-    rows.append([btn("‹ Store", "st_home"), btn("↻ Refresh", f"st_cat_{cat_key}")])
-    return f"{header(cat['icon'], cat['title'])}\n{TOP_BAR}\nBalance · <code>${fmt(u['balance'])}</code>\n<i>{esc(cat['subtitle'])}</i>", kb(rows)
+    rows.append([btn("< BACK >", "st_home"), btn("↻ Refresh", f"st_cat_{cat_key}")])
+    return f"{header(cat['icon'], cat['title'])}\n{TOP_BAR}\nBounty · <code>{format_bounty(u['balance'])}</code>\n<i>{esc(cat['subtitle'])}</i>", kb(rows)
 
 
 def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
@@ -2633,58 +3216,281 @@ def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tupl
         or (cat_key == "frames" and u.get("equipped_frame") == item_id)
         or (cat_key == "auras" and u.get("equipped_aura") == item_id)
     )
-    status = f"Owned: {qty} unopened" if cat_key == "crates" else ("Equipped" if equipped else ("Owned" if owned else "Locked"))
+    price_txt = f"{format_bounty(item['price'])} ({item['price_label']})" if item.get("price_label") else format_bounty(item["price"])
+    status = "Consumable XP Surge" if cat_key == "boosters" else ("Equipped" if equipped else ("Owned" if owned else "Locked"))
     text = (
         f"{header(item['emoji'], item['name'])}\n{TOP_BAR}\n"
-        f"├─ Tier    · <code>{esc(item['tier'])}</code>\n"
-        f"├─ Price   · <code>${fmt(item['price'])}</code>\n"
-        f"├─ Status  · <b>{status}</b>\n"
-        f"└─ Balance · <code>${fmt(u['balance'])}</code>\n{MID_BAR}\n"
+        f"├─ Tier   · <code>{esc(item['tier'])}</code>\n"
+        f"├─ Price  · <code>{price_txt}</code>\n"
+        f"├─ Status · <b>{status}</b>\n"
+        f"└─ Bounty · <code>{format_bounty(u['balance'])}</code>\n{MID_BAR}\n"
         f"<i>{esc(item['desc'])}</i>"
     )
     rows: list[list[InlineKeyboardButton]] = []
-    if cat_key == "crates":
-        if qty > 0:
-            rows.append([btn(f"🟣 Open Crate ({qty} left)", f"st_open_{item_id}")])
-        rows.append([btn(f"🟢 Buy 1 · ${fmt(item['price'])}", f"st_buy_crates_{item_id}")])
+    if cat_key == "boosters":
+        rows.append([btn(f"⚡ Buy +{item['xp_grant']} XP ({item.get('price_label', format_bounty(item['price']))})", f"st_cfm_boosters_{item_id}")])
+    elif is_equippable and owned and equipped:
+        rows.append([btn("✕ Unequip", f"inv_uneq_{cat_key}")])
     elif is_equippable and owned and not equipped:
-        rows.append([btn("⚡ Equip Now", f"st_eq_{cat_key}_{item_id}")])
+        rows.append([btn("⟡ Equip Now", f"st_eq_{cat_key}_{item_id}")])
     elif not owned:
-        rows.append([btn(f"🟢 Purchase · ${fmt(item['price'])}", f"st_buy_{cat_key}_{item_id}")])
-    rows.append([btn(f"‹ {cat['title']}", f"st_cat_{cat_key}"), btn("‹ Store", "st_home")])
+        rows.append([btn(f"✦ Purchase · {format_bounty(item['price'])}", f"st_buy_{cat_key}_{item_id}")])
+    rows.append([btn(f"‹ {cat['title']}", f"st_cat_{cat_key}"), btn("< MENU >", "act_home")])
+    return text, kb(rows)
+
+
+def build_inventory_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Inventory (/inv) with equip/unequip controls and direct Store button when empty."""
+    owned_titles = u.get("owned_titles", [])
+    inv = u.get("inventory", {})
+    lines: list[str] = []
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if owned_titles:
+        lines.append("♛ <b>Titles</b>")
+        for tid_code in owned_titles[:8]:
+            it = find_store_item("titles", tid_code)
+            if it:
+                mark = " (ACTIVE)" if u.get("equipped_title") == tid_code else ""
+                lines.append(f"  {it['emoji']} {esc(it['name'])}{mark}")
+
+    owned_frames = [iid for iid, q in inv.items() if q > 0 and any(x["id"] == iid for x in STORE_ITEMS["frames"])]
+    if owned_frames:
+        lines.append("▣ <b>Frames</b>")
+        for iid in owned_frames:
+            it = find_store_item("frames", iid)
+            if it:
+                mark = " (ACTIVE)" if u.get("equipped_frame") == iid else ""
+                lines.append(f"  {it['emoji']} {esc(it['name'])}{mark}")
+
+    owned_auras = [iid for iid, q in inv.items() if q > 0 and any(x["id"] == iid for x in STORE_ITEMS["auras"])]
+    if owned_auras:
+        lines.append("⟡ <b>Auras</b>")
+        for iid in owned_auras:
+            it = find_store_item("auras", iid)
+            if it:
+                mark = " (ACTIVE)" if u.get("equipped_aura") == iid else ""
+                lines.append(f"  {it['emoji']} {esc(it['name'])}{mark}")
+
+    other_items = [(iid, q) for iid, q in inv.items() if q > 0 and iid not in owned_frames and iid not in owned_auras]
+    if other_items:
+        lines.append("◇ <b>Relics & Crates</b>")
+        for iid, q in other_items[:8]:
+            _, it = find_any_item(iid)
+            if it:
+                lines.append(f"  {it['emoji']} {esc(it['name'])} ×<code>{q}</code>")
+
+    if not lines:
+        text = (
+            f"{header('▣', 'Inventory')}\n{TOP_BAR}\n"
+            "<i>Your inventory is empty right now.</i>\n\n"
+            "Visit the <b>Prism Store</b> to unlock Titles, Frames, Auras, and XP Boosters!"
+        )
+        return text, kb([[btn("◈ Open Prism Store", "act_store")], back_row("act_home", "< MENU >")])
+
+    text = f"{header('▣', 'Inventory')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\n<i>Bounty · {format_bounty(u['balance'])}</i>"
+    rows.append([btn("⟡ Equip / Unequip Gear", "act_equip"), btn("◈ Prism Store", "act_store")])
+    rows.append([btn("◈ My Cards", "act_cards_ALL_0"), btn("< MENU >", "act_home")])
+    return text, kb(rows)
+
+
+def build_equip_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    owned_titles = u.get("owned_titles", [])
+    inv = u.get("inventory", {})
+    rows: list[list[InlineKeyboardButton]] = []
+    for cat_key, col, label in (("titles", "equipped_title", "Title"), ("frames", "equipped_frame", "Frame"), ("auras", "equipped_aura", "Aura")):
+        cur = u.get(col)
+        if cur:
+            it = find_store_item(cat_key, cur)
+            rows.append([btn(f"✕ Unequip {label}: {it['name'] if it else cur}", f"inv_uneq_{cat_key}")])
+        pool = owned_titles if cat_key == "titles" else [it["id"] for it in STORE_ITEMS[cat_key] if inv.get(it["id"], 0) > 0]
+        for iid in pool[:4]:
+            if iid == cur:
+                continue
+            it = find_store_item(cat_key, iid)
+            if it:
+                rows.append([btn(f"⟡ Equip {label}: {it['name']}", f"inv_eq_{cat_key}_{iid}")])
+
+    if not rows:
+        return (
+            f"{header('⟡', 'Equip Gear')}\n{TOP_BAR}\n<i>You do not own any equippable Titles, Frames, or Auras yet.</i>",
+            kb([[btn("◈ Open Prism Store", "act_store")], back_row("act_home", "< MENU >")]),
+        )
+    text = (
+        f"{header('⟡', 'Equip Gear')}\n{TOP_BAR}\n"
+        f"├─ Title · {esc(get_display_title(u.get('equipped_title')))}\n"
+        f"├─ Frame · {esc(u.get('equipped_frame') or 'Default')}\n"
+        f"└─ Aura  · {esc(get_display_aura(u.get('equipped_aura')))}"
+    )
+    rows.append([btn("▣ Inventory", "act_inv"), btn("< MENU >", "act_home")])
+    return text, kb(rows)
+
+
+async def build_games_hub_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    boss = await rt().db.get_active_boss()
+    hp_bar = build_progress_bar(boss["current_hp"], boss["max_hp"], width=8)
+    text = (
+        f"{header('⚔', 'Games & World Boss')}\n{TOP_BAR}\n"
+        f"Bounty · <code>{format_bounty(u['balance'])}</code>\n"
+        f"Boss · {boss['icon']} <b>{esc(boss['name'])}</b>\n"
+        f"  {hp_bar} <code>{fmt(boss['current_hp'])}/{fmt(boss['max_hp'])}</code>\n{MID_BAR}\n"
+        "<i>Pick a mode below — every game supports button controls:</i>"
+    )
+    return text, kb([
+        [btn("◆ Mine / Bid", "gm_mine"), btn("⟡ Quiz", "gm_quiz")],
+        [btn("☠ Bounty Hunt", "gm_hunt"), btn("⌁ Lost Expedition", "gm_lost")],
+        [btn("◈ Dice", "gm_dice"), btn("✦ Slots", "gm_slots")],
+        [btn("◇ Roulette", "gm_roulette"), btn("ᛟ Poneglyph", "gm_poneglyph")],
+        [btn("▣ WordGrid", "gm_wordgrid"), btn("⚔ Strike Boss", "boss_view")],
+        [btn("♛ Boss Ranks", "lb_p_5"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_mine_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"{header('◆', 'Mines / Bid · Setup')}\n{TOP_BAR}\n"
+        f"Bounty · <code>{format_bounty(u['balance'])}</code>\n"
+        "Choose difficulty & stake:\n"
+        "├─ ◇ SAFE  (1 bomb · +0.3×/gem)\n"
+        "├─ ◆ RISK  (2 bombs · +0.6×/gem)\n"
+        "└─ ◈ BLAZE (3 bombs · +1.0×/gem)"
+    )
+    return text, kb([
+        [btn("◇ SAFE 1k", "mp_easy_1000"), btn("◇ SAFE 5k", "mp_easy_5000"), btn("◇ SAFE 10k", "mp_easy_10000")],
+        [btn("◆ RISK 5k", "mp_medium_5000"), btn("◆ RISK 10k", "mp_medium_10000"), btn("◆ RISK 25k", "mp_medium_25000")],
+        [btn("◈ BLAZE 5k", "mp_hard_5000"), btn("◈ BLAZE 25k", "mp_hard_25000"), btn("◈ BLAZE 50k", "mp_hard_50000")],
+        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_quiz_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    left = max(0, CONFIG["QUIZ_DAILY_LIMIT"] - int(u.get("daily_quiz_used", 0)))
+    text = (
+        f"{header('⟡', 'Anime Quiz · Setup')}\n{TOP_BAR}\n"
+        f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['QUIZ_DAILY_LIMIT']}</code>\n"
+        "Pick difficulty & stake:\n"
+        "├─ ◇ EASY (2×) · ◆ MEDIUM (3×) · ◈ HARD (4×)\n"
+        "└─ <i>Rule: Only the player who starts a quiz can answer it.</i>"
+    )
+    return text, kb([
+        [btn("◇ EASY 1k", "qp_easy_1000"), btn("◇ EASY 5k", "qp_easy_5000"), btn("◇ EASY 10k", "qp_easy_10000")],
+        [btn("◆ MED 5k", "qp_medium_5000"), btn("◆ MED 10k", "qp_medium_10000"), btn("◆ MED 25k", "qp_medium_25000")],
+        [btn("◈ HARD 5k", "qp_hard_5000"), btn("◈ HARD 10k", "qp_hard_10000"), btn("◈ HARD 25k", "qp_hard_25000")],
+        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_dice_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    left = max(0, CONFIG["DICE_DAILY_LIMIT"] - int(u.get("daily_dice_used", 0)))
+    text = (
+        f"{header('◈', 'Dice Wager · Setup')}\n{TOP_BAR}\n"
+        f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['DICE_DAILY_LIMIT']}</code>\n"
+        "<i>Pick a stake to roll 1×–6× multiplier:</i>"
+    )
+    return text, kb([
+        [btn("1k", "dp_1000"), btn("5k", "dp_5000"), btn("10k", "dp_10000")],
+        [btn("25k", "dp_25000"), btn("50k", "dp_50000"), btn("100k", "dp_100000")],
+        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_slots_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    left = max(0, CONFIG["SLOTS_DAILY_LIMIT"] - int(u.get("daily_slots_used", 0)))
+    text = (
+        f"{header('✦', 'Grand Line Slots')}\n{TOP_BAR}\n"
+        f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['SLOTS_DAILY_LIMIT']}</code>\n"
+        "3/3 match = <b>5×</b>  ·  2/3 match = <b>2×</b>"
+    )
+    return text, kb([
+        [btn("Spin 1k", "sl_1000"), btn("Spin 5k", "sl_5000"), btn("Spin 10k", "sl_10000")],
+        [btn("Spin 25k", "sl_25000"), btn("Spin 50k", "sl_50000")],
+        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_roulette_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    left = max(0, CONFIG["ROULETTE_DAILY_LIMIT"] - int(u.get("daily_roulette_used", 0)))
+    text = (
+        f"{header('◇', 'Crimson Roulette')}\n{TOP_BAR}\n"
+        f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['ROULETTE_DAILY_LIMIT']}</code>\n"
+        "Crimson (2×) · Obsidian (2×) · Gold Zero (10×)"
+    )
+    return text, kb([
+        [btn("◈ Crimson 5k", "rl_red_5000"), btn("◆ Obsidian 5k", "rl_black_5000"), btn("♛ Gold 5k", "rl_gold_5000")],
+        [btn("◈ Crimson 25k", "rl_red_25000"), btn("◆ Obsidian 25k", "rl_black_25000"), btn("♛ Gold 10k", "rl_gold_10000")],
+        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_boss_view(boss: dict[str, Any], u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    now = time.time()
+    last = float(u.get("last_boss_at") or 0)
+    rem = max(0.0, CONFIG["BOSS_COOLDOWN_SEC"] - (now - last)) if last > 0 else 0.0
+    cd_txt = f"<code>{format_cooldown(rem)}</code>" if rem > 0 else "<b>READY</b>"
+    text = (
+        f"{header(boss['icon'], boss['name'])}\n{TOP_BAR}\n"
+        f"HP · {build_progress_bar(boss['current_hp'], boss['max_hp'], width=10)}\n"
+        f"     <code>{fmt(boss['current_hp'])} / {fmt(boss['max_hp'])}</code>\n{MID_BAR}\n"
+        f"├─ Your Total DMG · <code>{fmt(u.get('boss_damage_total', 0))}</code>\n"
+        f"├─ Attack Status  · {cd_txt} (10m cd)\n"
+        f"└─ KO Bonus       · <code>+฿15,000</code> + <code>+80 XP</code>"
+    )
+    return text, kb([
+        [btn("⚔ Strike Boss!", "boss_hit")],
+        [btn("♛ Boss Rankings", "lb_p_5"), btn("↻ Refresh", "boss_view")],
+        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+    ])
+
+
+def build_ttt_board_view(game: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    sym = {0: "·", 1: "✕", 2: "◯"}
+    turn_name = game["p1Name"] if game["turn"] == 1 else game["p2Name"]
+    status = f"Winner · <b>{esc(game['winner'])}</b>" if game.get("winner") else (
+        "<b>Draw!</b>" if game.get("draw") else f"Turn · <b>{esc(trim_name(turn_name, 14))}</b> ({sym[game['turn']]})"
+    )
+    text = (
+        f"{header('▣', 'Tic-Tac-Toe Duel')}\n{TOP_BAR}\n"
+        f"✕ {esc(trim_name(game['p1Name'], 12))}  vs  ◯ {esc(trim_name(game['p2Name'], 12))}\n"
+        f"{status}"
+    )
+    rows = [
+        [btn(sym[game["board"][r * 3 + c]], f"ttt_m_{game['id']}_{r * 3 + c}") for c in range(3)]
+        for r in range(3)
+    ]
     return text, kb(rows)
 
 
 async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[str, InlineKeyboardMarkup]:
-    """4-page Leaderboard: Rich, Guilds, Level, and Top 3 By Title."""
-    page = page_num if page_num in (1, 2, 3, 4) else 1
+    """5-page Leaderboard: Rich, Guilds, Level, Top 3 By Title, and Boss Rankings."""
+    page = page_num if page_num in (1, 2, 3, 4, 5) else 1
     data = await rt().db.get_leaderboard(page, caller_id)
-    prev_p = 4 if page == 1 else page - 1
-    next_p = 1 if page == 4 else page + 1
+    prev_p = 5 if page == 1 else page - 1
+    next_p = 1 if page == 5 else page + 1
     markup = kb([
         [
-            btn(f"{'• ' if page == 1 else ''}💰 Rich", "lb_p_1"),
-            btn(f"{'• ' if page == 2 else ''}🛡️ Guilds", "lb_p_2"),
-            btn(f"{'• ' if page == 3 else ''}⚡ Level", "lb_p_3"),
-            btn(f"{'• ' if page == 4 else ''}👑 Titles", "lb_p_4"),
+            btn(f"{'• ' if page == 1 else ''}Rich", "lb_p_1"),
+            btn(f"{'• ' if page == 2 else ''}Guild", "lb_p_2"),
+            btn(f"{'• ' if page == 3 else ''}Lv", "lb_p_3"),
+            btn(f"{'• ' if page == 4 else ''}Titles", "lb_p_4"),
+            btn(f"{'• ' if page == 5 else ''}Boss", "lb_p_5"),
         ],
-        [btn("‹ Prev", f"lb_p_{prev_p}"), btn(f"Page {page}/4", f"lb_p_{page}"), btn("Next ›", f"lb_p_{next_p}")],
-        back_row("act_home"),
+        [btn("‹ Prev", f"lb_p_{prev_p}"), btn(f"Page {page}/5", f"lb_p_{page}"), btn("Next ›", f"lb_p_{next_p}")],
+        back_row("act_home", "< MENU >"),
     ])
     ts = get_timestamp_ist()
     if page == 1:
-        lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 16))}</b> · <code>${fmt(r['balance'])}</code>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
-        text = f"{header('💰', 'Richest Players · 1/4')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>${fmt(data['my_val'])}</code>)\nVault · <code>${fmt(data['vault'])}</code>\n<i>{ts}</i>"
+        lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 16))}</b> · <code>{format_bounty(r['balance'])}</code>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
+        text = f"{header('◈', 'Highest Bounty · 1/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{format_bounty(data['my_val'])}</code>)\nVault · <code>{format_bounty(data['vault'])}</code>\n<i>{ts}</i>"
     elif page == 2:
         lines = [
-            f"{rank_badge(i)} {r['emoji']} <b>{esc(trim_name(r['name'], 14))}</b> <i>({find_guild_title(r['guild_title_id'])['name']})</i>\n   {r['member_count']}/{CONFIG['GUILD_MAX_MEMBERS']} members · <code>${fmt(r['combined_balance'])}</code>"
+            f"{rank_badge(i)} {r['emoji']} <b>{esc(trim_name(r['name'], 14))}</b> <i>({find_guild_title(r['guild_title_id'])['name']})</i>\n   {r['member_count']}/{CONFIG['GUILD_MAX_MEMBERS']} members · <code>{format_bounty(r['combined_balance'])}</code>"
             for i, r in enumerate(data["rows"])
         ] or ["<i>No guilds founded yet.</i>"]
-        text = f"{header('🛡️', 'Top Guilds · 2/4')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
+        text = f"{header('⛨', 'Top Crews / Guilds · 2/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
     elif page == 3:
         lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 14))}</b> · <b>Lv.{get_level_info(r['xp'])['level']}</b> <i>({fmt(r['xp'])} XP)</i>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
-        text = f"{header('⚡', 'Level Leaders · 3/4')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{fmt(data['my_val'])} XP</code>)\n<i>{ts}</i>"
-    else:
+        text = f"{header('⚡', 'Level Leaders · 3/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{fmt(data['my_val'])} XP</code>)\n<i>{ts}</i>"
+    elif page == 4:
         blocks: list[str] = []
         for sec in data["sections"]:
             t = sec["title"]
@@ -2692,9 +3498,17 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
             if not holders:
                 h_lines = ["  <i>No title holders yet.</i>"]
             else:
-                h_lines = [f"  {rank_badge(i)} <b>{esc(trim_name(h['name'], 15))}</b> · <code>${fmt(h['balance'])}</code>" for i, h in enumerate(holders)]
+                h_lines = [f"  {rank_badge(i)} <b>{esc(trim_name(h['name'], 15))}</b> · <code>{format_bounty(h['balance'])}</code>" for i, h in enumerate(holders)]
             blocks.append(f"⬡ {t['emoji']} <b>{esc(t['name'])}</b>\n" + "\n".join(h_lines))
-        text = f"{header('👑', 'Top 3 By Title · 4/4')}\n{TOP_BAR}\n" + f"\n{MID_BAR}\n".join(blocks) + f"\n{MID_BAR}\n<i>Vault · ${fmt(data['vault'])}  ·  {ts}</i>"
+        text = f"{header('♛', 'Top 3 By Title · 4/5')}\n{TOP_BAR}\n" + f"\n{MID_BAR}\n".join(blocks) + f"\n{MID_BAR}\n<i>Vault · {format_bounty(data['vault'])}  ·  {ts}</i>"
+    else:
+        boss = data.get("boss")
+        boss_hdr = f"Active Boss · {boss['icon']} <b>{esc(boss['name'])}</b> ({fmt(boss['current_hp'])} HP)\n{MID_BAR}\n" if boss else ""
+        lines = [
+            f"{rank_badge(i)} {get_faction_info(r.get('faction'))['icon']} <b>{esc(trim_name(r['name'], 14))}</b> · <code>{fmt(r['boss_damage_total'])} DMG</code>"
+            for i, r in enumerate(data["rows"])
+        ] or ["<i>No boss strikes logged yet. Use /boss!</i>"]
+        text = f"{header('⚔', 'Boss Raid Rankings · 5/5')}\n{TOP_BAR}\n{boss_hdr}" + "\n".join(lines) + f"\n{MID_BAR}\nYour DMG · #{data['my_pos'] or '—'} (<code>{fmt(data['my_val'])} DMG</code>)\n<i>{ts}</i>"
     return text, markup
 
 
@@ -3291,8 +4105,12 @@ async def cmd_dice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await safe_reply(update, context, "⏳ Wait for your current action to finish.")
         return
     amount = is_valid_int_amount(context.args[0]) if context.args else None
+    if not context.args:
+        text, markup = build_dice_picker_view(u)
+        await safe_reply(update, context, text, markup)
+        return
     if amount is None or amount < CONFIG["DICE_MIN_BET"]:
-        await safe_reply(update, context, f"ℹ️ Usage: <code>/dice &lt;amount&gt;</code> (min <code>${fmt(CONFIG['DICE_MIN_BET'])}</code>)")
+        await safe_reply(update, context, f"◇ Usage: <code>/dice &lt;amount&gt;</code> (min <code>{format_bounty(CONFIG['DICE_MIN_BET'])}</code>)")
         return
     status, cur = await rt().db.try_start_dice(tid, amount)
     if status == "limit":
@@ -3393,6 +4211,10 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if any(q["uid"] == tid for q in rt().sessions.active_quizzes.values()):
         await safe_reply(update, context, "⚠️ You already have an active quiz question open!")
         return
+    if not context.args:
+        text, markup = build_quiz_picker_view(u)
+        await safe_reply(update, context, text, markup)
+        return
     mode = "easy"
     bet = CONFIG["QUIZ_MIN_BET"]
     for raw in context.args or []:
@@ -3447,6 +4269,10 @@ async def cmd_bid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if any(g["uid"] == tid for g in rt().sessions.active_mines.values()):
         await safe_reply(update, context, "⚠️ Finish or cash out your current Mines board first!")
         return
+    if not context.args:
+        text, markup = build_mine_picker_view(u)
+        await safe_reply(update, context, text, markup)
+        return
     mode = "easy"
     bet = CONFIG["BID_MIN_BET"]
     for raw in context.args or []:
@@ -3488,6 +4314,295 @@ async def cmd_bid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     }
     rt().sessions.active_mines[gid] = game
     text, markup = build_mine_board(game, reveal=False)
+    await safe_reply(update, context, text, markup)
+
+
+# --- Additional PRD Commands: Wanted, Switch, Inv, Equip, Games & Boss ---
+
+async def cmd_wanted(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    msg = update.effective_message
+    target = msg.reply_to_message.from_user if (msg and msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot) else update.effective_user
+    await rt().db.get_user(target)
+    text, markup = await build_wanted_poster_view(str(target.id))
+    await safe_reply(update, context, text, markup)
+
+
+async def cmd_switch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = build_faction_switch_view(u)
+    await safe_reply(update, context, text, markup)
+
+
+async def cmd_inv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = build_inventory_view(u)
+    await safe_reply(update, context, text, markup)
+
+
+async def cmd_equip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = build_equip_view(u)
+    await safe_reply(update, context, text, markup)
+
+
+async def cmd_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = await build_games_hub_view(u)
+    await safe_reply(update, context, text, markup)
+
+
+async def _do_hunt(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: bool = False) -> None:
+    u = await rt().db.get_user(update.effective_user)
+    status, res = await rt().db.run_hunt(u["telegram_id"])
+    if status == "cooldown":
+        txt = f"⏳ Bounty Hunt recharging. Ready in <code>{format_cooldown(res['remaining'])}</code>."
+        markup = kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]])
+    else:
+        fac = get_faction_info(res.get("faction"))
+        card_line = f"\n├─ Loot Card · <b>[{esc(res['card']['card_id'])}] {esc(res['card']['name'])}</b> ({res['card']['rarity']})" if res.get("card") else ""
+        hunt_title = f"{fac['name']} Bounty Hunt"
+        txt = (
+            f"{header(fac['icon'], hunt_title)}\n{TOP_BAR}\n"
+            f"├─ Reward · <b>+{format_bounty(res['reward'])}</b>\n"
+            f"├─ XP     · <code>+{res['xp']} XP</code>{card_line}\n"
+            f"└─ Bounty · <code>{format_bounty(res['balance'])}</code>\n"
+            f"<i>Next hunt available in 5m.</i>"
+        )
+        markup = kb([[btn("⚔ Strike Boss", "boss_view"), btn("< BACK >", "act_games")], back_row("act_home", "< MENU >")])
+    if edit:
+        await safe_edit(update, context, txt, markup, "Hunt complete!" if status == "ok" else "On cooldown")
+    else:
+        await safe_reply(update, context, txt, markup)
+
+
+async def cmd_hunt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    await _do_hunt(update, context, edit=False)
+
+
+async def _do_lost(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: bool = False) -> None:
+    u = await rt().db.get_user(update.effective_user)
+    status, res = await rt().db.run_lost_expedition(u["telegram_id"])
+    if status == "cooldown":
+        txt = f"⏳ Expedition ship is resting. Ready in <code>{format_cooldown(res['remaining'])}</code>."
+        markup = kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]])
+    else:
+        d = int(res["delta"])
+        sign = f"+{format_bounty(d)}" if d >= 0 else f"-{format_bounty(abs(d))}"
+        card_line = f"\n├─ Relic Card · <b>[{esc(res['card']['card_id'])}] {esc(res['card']['name'])}</b>" if res.get("card") else ""
+        txt = (
+            f"{header('⌁', 'Lost Expedition')}\n{TOP_BAR}\n"
+            f"<i>{esc(res['event'])}.</i>\n"
+            f"├─ Outcome · <b>{sign}</b>\n"
+            f"├─ XP      · <code>+{res['xp']} XP</code>{card_line}\n"
+            f"└─ Bounty  · <code>{format_bounty(res['balance'])}</code>"
+        )
+        markup = kb([[btn("☠ Bounty Hunt", "gm_hunt"), btn("< BACK >", "act_games")], back_row("act_home", "< MENU >")])
+    if edit:
+        await safe_edit(update, context, txt, markup, "Expedition logged" if status == "ok" else "On cooldown")
+    else:
+        await safe_reply(update, context, txt, markup)
+
+
+async def cmd_lost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    await _do_lost(update, context, edit=False)
+
+
+async def cmd_slots(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    if not context.args:
+        text, markup = build_slots_picker_view(u)
+        await safe_reply(update, context, text, markup)
+        return
+    bet = is_valid_int_amount(context.args[0])
+    if bet is None or bet < CONFIG["SLOTS_MIN_BET"]:
+        await safe_reply(update, context, f"◇ Min stake is <code>{format_bounty(CONFIG['SLOTS_MIN_BET'])}</code>.")
+        return
+    await _run_slots_spin(update, context, u["telegram_id"], bet, edit=False)
+
+
+async def _run_slots_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str, bet: int, *, edit: bool = True) -> None:
+    status, cur = await rt().db.try_start_daily_wager(tid, "daily_slots_used", CONFIG["SLOTS_DAILY_LIMIT"], bet)
+    if status != "ok":
+        msg = "Daily Slots limit reached!" if status == "limit" else f"Need {format_bounty(bet)}."
+        if edit and update.callback_query:
+            await safe_answer(update.callback_query, msg, show_alert=True)
+        else:
+            await safe_reply(update, context, f"⚠ {msg}")
+        return
+    r1, r2, r3 = (random.choice(SLOTS_REELS) for _ in range(3))
+    if r1 == r2 == r3:
+        payout, label = bet * 5, "TRIPLE MATCH · 5×"
+    elif r1 == r2 or r2 == r3 or r1 == r3:
+        payout, label = bet * 2, "PAIR MATCH · 2×"
+    else:
+        payout, label = 0, "No Match"
+    updated = await rt().db.settle_simple_wager(tid, "slots", bet, payout, f"Slots {label}")
+    left = max(0, CONFIG["SLOTS_DAILY_LIMIT"] - int(updated.get("daily_slots_used", 0)))
+    text = (
+        f"{header('✦', 'Grand Line Slots')}\n{TOP_BAR}\n"
+        f"     ╔═══════════╗\n     ║  {r1}  {r2}  {r3}  ║\n     ╚═══════════╝\n"
+        f"├─ Result · <b>{label}</b>\n"
+        f"├─ Stake  · <code>{format_bounty(bet)}</code>\n"
+        f"├─ Payout · <code>{format_bounty(payout)}</code>\n"
+        f"└─ Bounty · <code>{format_bounty(updated['balance'])}</code>"
+    )
+    rows = []
+    if left > 0:
+        rows.append([btn(f"✦ Spin {fmt(bet)} Again ({left})", f"sl_{bet}")])
+    rows.append([btn("< BACK >", "gm_slots"), btn("< MENU >", "act_home")])
+    if edit:
+        await safe_edit(update, context, text, kb(rows), label)
+    else:
+        await safe_reply(update, context, text, kb(rows))
+
+
+async def cmd_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = build_roulette_picker_view(u)
+    await safe_reply(update, context, text, markup)
+
+
+async def _run_roulette_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str, pick: str, bet: int) -> None:
+    status, _ = await rt().db.try_start_daily_wager(tid, "daily_roulette_used", CONFIG["ROULETTE_DAILY_LIMIT"], bet)
+    if status != "ok":
+        msg = "Daily Roulette limit reached!" if status == "limit" else f"Need {format_bounty(bet)}."
+        await safe_answer(update.callback_query, msg, show_alert=True)
+        return
+    pocket = random.randint(0, 18)
+    color = "gold" if pocket == 0 else ("red" if pocket % 2 == 1 else "black")
+    color_label = {"gold": "♛ Gold 0", "red": "◈ Crimson", "black": "◆ Obsidian"}[color]
+    payout = (bet * 10 if pick == "gold" else bet * 2) if pick == color else 0
+    note = f"Roulette hit {color_label}"
+    updated = await rt().db.settle_simple_wager(tid, "roulette", bet, payout, note)
+    text = (
+        f"{header('◇', 'Crimson Roulette')}\n{TOP_BAR}\n"
+        f"├─ Pick   · <b>{pick.upper()}</b>\n"
+        f"├─ Landed · <b>{color_label} (#{pocket})</b>\n"
+        f"├─ Payout · <b>{format_bounty(payout)}</b>\n"
+        f"└─ Bounty · <code>{format_bounty(updated['balance'])}</code>"
+    )
+    await safe_edit(update, context, text, kb([[btn("↻ Spin Again", "gm_roulette"), btn("< MENU >", "act_home")]]), color_label)
+
+
+async def _start_poneglyph(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str, *, edit: bool = False) -> None:
+    rem = await rt().db.check_poneglyph_ready(tid)
+    if rem > 0:
+        txt = f"⏳ Poneglyph cipher seals recharge in <code>{format_cooldown(rem)}</code>."
+        markup = kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]])
+        if edit:
+            await safe_edit(update, context, txt, markup, "On cooldown")
+        else:
+            await safe_reply(update, context, txt, markup)
+        return
+    cipher = random.choice(PONEGLYPH_CIPHERS)
+    pid = gen_short_id("pg")
+    rt().sessions.active_poneglyphs[pid] = {"uid": tid, "ans": cipher["a"], "prompt": cipher["prompt"], "options": cipher["options"]}
+    text = (
+        f"{header('ᛟ', 'Ancient Poneglyph')}\n{TOP_BAR}\n"
+        f"<b>{cipher['glyph']}</b>\n{MID_BAR}\n{esc(cipher['prompt'])}\n"
+        "<i>Decode correctly to claim bounty & +60 XP!</i>"
+    )
+    rows = [[btn(opt, f"pg_a_{pid}_{i}")] for i, opt in enumerate(cipher["options"])]
+    rows.append([btn("✕ Cancel", "act_games")])
+    if edit:
+        await safe_edit(update, context, text, kb(rows), "Cipher loaded")
+    else:
+        await safe_reply(update, context, text, kb(rows))
+
+
+async def cmd_poneglyph(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    await _start_poneglyph(update, context, u["telegram_id"], edit=False)
+
+
+async def _start_wordgrid(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str, *, edit: bool = False) -> None:
+    word, hint = random.choice(WORDGRID_BANK)
+    letters = list(word)
+    random.shuffle(letters)
+    scrambled = " ".join(letters)
+    if "".join(letters) == word:
+        letters.reverse()
+        scrambled = " ".join(letters)
+    rt().sessions.active_wordgrids[tid] = {"word": word, "hint": hint, "created_at": time.monotonic()}
+    text = (
+        f"{header('▣', 'WordGrid Scramble')}\n{TOP_BAR}\n"
+        f"Letters · <code>{scrambled}</code>\n"
+        f"Hint    · <i>{esc(hint)}</i>\n{MID_BAR}\n"
+        "<i>Reply with the unscrambled word in chat for +฿4,000 & +30 XP!</i>"
+    )
+    markup = kb([[btn("✕ Cancel", "wg_cancel"), btn("< BACK >", "act_games")]])
+    if edit:
+        await safe_edit(update, context, text, markup, "WordGrid started")
+    else:
+        await safe_reply(update, context, text, markup)
+
+
+async def cmd_wordgrid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    await _start_wordgrid(update, context, u["telegram_id"], edit=False)
+
+
+async def cmd_ttt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Reply-based Tic-Tac-Toe duel (/ttt)."""
+    if not allow_cmd(update):
+        return
+    msg = update.effective_message
+    if not msg or not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await safe_reply(update, context, "◇ Reply to a player's message with <code>/ttt</code> to start Tic-Tac-Toe!")
+        return
+    opp = msg.reply_to_message.from_user
+    if opp.is_bot or opp.id == update.effective_user.id:
+        await safe_reply(update, context, "⚠ Choose another player for Tic-Tac-Toe.")
+        return
+    p1 = await rt().db.get_user(update.effective_user)
+    p2 = await rt().db.get_user(opp)
+    gid = gen_short_id("tt")
+    game = {
+        "id": gid, "p1Id": p1["telegram_id"], "p1Name": p1["name"],
+        "p2Id": p2["telegram_id"], "p2Name": p2["name"],
+        "board": [0] * 9, "turn": 1, "winner": None, "draw": False,
+    }
+    rt().sessions.active_ttt[gid] = game
+    text, markup = build_ttt_board_view(game)
+    await safe_reply(update, context, text, markup)
+
+
+async def cmd_boss(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    boss = await rt().db.get_active_boss()
+    text, markup = build_boss_view(boss, u)
+    await safe_reply(update, context, text, markup)
+
+
+async def cmd_bosslb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allow_cmd(update):
+        return
+    u = await rt().db.get_user(update.effective_user)
+    text, markup = await build_leaderboard_view(5, u["telegram_id"])
     await safe_reply(update, context, text, markup)
 
 
@@ -3853,6 +4968,25 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     tid = str(user.id)
+
+    # 0) Active WordGrid answer attempt
+    wg = rt().sessions.active_wordgrids.get(tid)
+    if wg and msg.text and not msg.text.startswith("/"):
+        guess = msg.text.strip().upper()
+        if guess == "CANCEL":
+            rt().sessions.active_wordgrids.pop(tid, None)
+            await safe_reply(update, context, "✕ WordGrid cancelled.", kb([back_row("act_games")]))
+            return
+        if guess == wg["word"]:
+            rt().sessions.active_wordgrids.pop(tid, None)
+            updated = await rt().db.grant_minigame_reward(tid, "wordgrid", 4_000, 30, f"Solved WordGrid ({wg['word']})")
+            await safe_reply(
+                update,
+                context,
+                f"{header('✦', 'WordGrid Solved!')}\n{MID_BAR}\nWord · <b>{wg['word']}</b>\nReward · <b>+฿4,000</b> + <code>+30 XP</code>\nBounty · <code>{format_bounty(updated['balance'])}</code>",
+                kb([[btn("▣ Play Again", "gm_wordgrid"), btn("< MENU >", "act_home")]]),
+            )
+            return
 
     # 1) Active interactive text prompt (custom bid, add admin, set auction chat, broadcast)
     prompt = rt().sessions.input_prompts.get(tid)
@@ -4267,6 +5401,7 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
 async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
     query = update.callback_query
     is_mgr = await has_perm(tid, "auction")
+    is_owner = rt().settings.is_owner(tid)
 
     if data == "act_auction":
         text, markup = await build_auction_hub_view(tid)
@@ -4280,7 +5415,7 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
             await safe_answer(query, "Auction lot not found.", show_alert=True)
             return
         caption = format_auction_caption(auc)
-        markup = build_auction_markup(auc, show_back=True, is_manager=is_mgr)
+        markup = build_auction_markup(auc, show_back=True, is_manager=is_mgr, is_owner=is_owner)
         msg = query.message
         if auc.get("card_photo") and isinstance(msg, Message) and not msg.photo:
             try:
@@ -4310,7 +5445,7 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
                 update,
                 context,
                 format_auction_caption(auc),
-                build_auction_markup(auc, show_back=show_back, is_manager=is_mgr and show_back),
+                build_auction_markup(auc, show_back=show_back, is_manager=is_mgr and show_back, is_owner=is_owner and show_back),
                 note,
             )
         else:
@@ -4329,7 +5464,7 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
         await safe_reply(
             update,
             context,
-            f"🟡 Enter your custom bid for Lot <code>#{lot_id}</code> (min <code>${fmt(next_min)}</code>), or type <code>cancel</code>.",
+            f"⟡ Enter your custom bid for Lot <code>#{lot_id}</code> (min <code>{format_bounty(next_min)}</code>), or type <code>cancel</code>.",
             reply_to_msg=False,
         )
         return
@@ -4344,7 +5479,49 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
         if not auc:
             await safe_answer(query, "Auction not found.", show_alert=True)
             return
-        await safe_edit(update, context, format_auction_caption(auc, closed_reason=status), build_auction_markup(auc, show_back=True, is_manager=False), f"Lot {status.upper()}")
+        await safe_edit(
+            update,
+            context,
+            format_auction_caption(auc, closed_reason=status),
+            build_auction_markup(auc, show_back=True, is_manager=False, is_owner=is_owner),
+            f"Lot {status.upper()}",
+        )
+        return
+
+    # STRICT OWNER-ONLY AUCTION DELETE (admins are explicitly blocked)
+    if data.startswith("auc_del_"):
+        if not is_owner:
+            await safe_answer(query, "Owner-only action. Admins cannot delete auctions.", show_alert=True)
+            return
+        lot_id = int(data.split("_")[-1])
+        await safe_edit(
+            update,
+            context,
+            f"{header('⚠', f'Delete Auction Lot #{lot_id}?')}\n{MID_BAR}\n"
+            "This permanently removes the lot and bid history from SQLite.\n"
+            "Any active top bid is refunded automatically.",
+            kb([[btn("☠ Confirm Delete", f"auc_delcfm_{lot_id}")], [btn("✕ Cancel", f"auc_view_{lot_id}")]]),
+            "Confirm delete",
+        )
+        return
+
+    if data.startswith("auc_delcfm_"):
+        if not is_owner:
+            await safe_answer(query, "Owner-only action. Admins cannot delete auctions.", show_alert=True)
+            return
+        lot_id = int(data.split("_")[-1])
+        ok, deleted = await rt().db.delete_auction(lot_id)
+        if not ok or not deleted:
+            await safe_answer(query, "Lot not found.", show_alert=True)
+            return
+        await sync_auction_channel_message(context.bot, deleted, closed_reason="cancelled")
+        await safe_edit(
+            update,
+            context,
+            f"☠ Auction Lot <code>#{lot_id}</code> permanently deleted by Bot Owner.",
+            kb([[btn("‹ Auctions", "act_auction"), btn("< MENU >", "act_home")]]),
+            "Deleted",
+        )
 
 
 async def _handle_guild_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
@@ -4478,6 +5655,209 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "act_rank":
         text, markup = await build_rank_view(tid)
         await safe_edit(update, context, text, markup, "Profile")
+    elif data == "act_wanted":
+        text, markup = await build_wanted_poster_view(tid)
+        await safe_edit(update, context, text, markup, "Wanted Poster")
+    elif data == "act_switch":
+        text, markup = build_faction_switch_view(u)
+        await safe_edit(update, context, text, markup, "Factions")
+    elif data.startswith("sw_sel_"):
+        target_key = data[len("sw_sel_") :]
+        if target_key not in FACTIONS:
+            await safe_answer(query, "Invalid faction.", show_alert=True)
+            return
+        text, markup = build_faction_confirm_view(u, target_key)
+        await safe_edit(update, context, text, markup, "Confirm switch")
+    elif data.startswith("sw_cfm_"):
+        target_key = data[len("sw_cfm_") :]
+        status, updated, meta = await rt().db.switch_faction(tid, target_key)
+        if status == "ok" and updated:
+            fac = get_faction_info(target_key)
+            join_title = f"Joined {fac['name']}"
+            await safe_edit(
+                update,
+                context,
+                f"{header(fac['icon'], join_title)}\n{MID_BAR}\n"
+                f"Penalty paid · <code>-{format_bounty(meta['penalty'])}</code>\n"
+                f"New Bounty   · <code>{format_bounty(updated['balance'])}</code>\n"
+                "<i>Next faction switch unlocks in 24h.</i>",
+                kb([[btn("☠ Wanted Poster", "act_wanted"), btn("< MENU >", "act_home")]]),
+                f"Switched to {fac['name']}!",
+            )
+        elif status == "cooldown":
+            await safe_answer(query, f"Cooldown: {format_cooldown(meta['remaining'])} left.", show_alert=True)
+        else:
+            await safe_answer(query, f"Cannot switch ({status}).", show_alert=True)
+    elif data == "act_inv":
+        text, markup = build_inventory_view(u)
+        await safe_edit(update, context, text, markup, "Inventory")
+    elif data == "act_equip":
+        text, markup = build_equip_view(u)
+        await safe_edit(update, context, text, markup, "Equip Gear")
+    elif data.startswith("inv_eq_"):
+        _, _, cat_key, item_id = data.split("_", 3)
+        updated = await rt().db.equip_cosmetic(tid, cat_key, item_id)
+        if updated:
+            text, markup = build_equip_view(updated)
+            await safe_edit(update, context, text, markup, "Equipped!")
+        else:
+            await safe_answer(query, "Item not owned.", show_alert=True)
+    elif data.startswith("inv_uneq_"):
+        cat_key = data[len("inv_uneq_") :]
+        updated = await rt().db.unequip_cosmetic(tid, cat_key)
+        if updated:
+            text, markup = build_equip_view(updated)
+            await safe_edit(update, context, text, markup, "Unequipped")
+        else:
+            await safe_answer(query, "Nothing to unequip.")
+    elif data == "act_games":
+        text, markup = await build_games_hub_view(u)
+        await safe_edit(update, context, text, markup, "Games")
+    elif data == "gm_mine":
+        text, markup = build_mine_picker_view(u)
+        await safe_edit(update, context, text, markup, "Mine / Bid")
+    elif data == "gm_quiz":
+        text, markup = build_quiz_picker_view(u)
+        await safe_edit(update, context, text, markup, "Quiz")
+    elif data == "gm_dice":
+        text, markup = build_dice_picker_view(u)
+        await safe_edit(update, context, text, markup, "Dice")
+    elif data == "gm_slots":
+        text, markup = build_slots_picker_view(u)
+        await safe_edit(update, context, text, markup, "Slots")
+    elif data == "gm_roulette":
+        text, markup = build_roulette_picker_view(u)
+        await safe_edit(update, context, text, markup, "Roulette")
+    elif data == "gm_hunt":
+        await _do_hunt(update, context, edit=True)
+    elif data == "gm_lost":
+        await _do_lost(update, context, edit=True)
+    elif data == "gm_poneglyph":
+        await _start_poneglyph(update, context, tid, edit=True)
+    elif data == "gm_wordgrid":
+        await _start_wordgrid(update, context, tid, edit=True)
+    elif data == "wg_cancel":
+        rt().sessions.active_wordgrids.pop(tid, None)
+        text, markup = await build_games_hub_view(u)
+        await safe_edit(update, context, text, markup, "Cancelled")
+    elif data == "boss_view":
+        boss = await rt().db.get_active_boss()
+        text, markup = build_boss_view(boss, u)
+        await safe_edit(update, context, text, markup, "World Boss")
+    elif data == "boss_hit":
+        st, res = await rt().db.strike_boss(tid)
+        if st == "cooldown":
+            await safe_answer(query, f"Boss strike recharging: {format_cooldown(res['remaining'])}", show_alert=True)
+        else:
+            ko = f"\n<b>BOSS DEFEATED!</b> New foe spawned: {esc(res['next_boss']['name'])}" if res.get("defeated") and res.get("next_boss") else ""
+            text = (
+                f"{header('⚔', 'Boss Strike Landed!')}\n{TOP_BAR}\n"
+                f"├─ Target · <b>{esc(res['boss_name'])}</b>\n"
+                f"├─ Damage · <b>{fmt(res['dmg'])} DMG</b> (Total <code>{fmt(res['total_dmg'])}</code>)\n"
+                f"├─ Reward · <b>+{format_bounty(res['reward'])}</b> + <code>+{res['xp']} XP</code>\n"
+                f"└─ Boss HP· <code>{fmt(res['new_hp'])}/{fmt(res['max_hp'])}</code>{ko}"
+            )
+            await safe_edit(update, context, text, kb([[btn("♛ Boss Rankings", "lb_p_5"), btn("‹ Boss", "boss_view")], back_row("act_home", "< MENU >")]), f"{fmt(res['dmg'])} DMG!")
+    elif data.startswith("mp_"):
+        _, mode, bet_s = data.split("_")
+        bet = int(bet_s)
+        if any(g["uid"] == tid for g in rt().sessions.active_mines.values()):
+            await safe_answer(query, "Finish your active Mines board first!", show_alert=True)
+            return
+        ok, cur = await rt().db.try_start_bid(tid, bet)
+        if not ok:
+            await safe_answer(query, f"Need {format_bounty(bet)}.", show_alert=True)
+            return
+        cfg = CONFIG["BID_MODES"][mode]
+        bombs = set(random.sample(range(9), cfg["bombs"]))
+        gid = gen_short_id("m")
+        game = {"id": gid, "uid": tid, "name": u["name"], "bet": bet, "mode": mode, "modeLabel": cfg["label"], "stepMult": cfg["step_mult"], "bombs": bombs, "opened": set(), "safeTotal": 9 - len(bombs), "finished": False}
+        rt().sessions.active_mines[gid] = game
+        text, markup = build_mine_board(game, reveal=False)
+        await safe_edit(update, context, text, markup, f"Mines {cfg['label']}")
+    elif data.startswith("qp_"):
+        _, mode, bet_s = data.split("_")
+        bet = int(bet_s)
+        if any(q["uid"] == tid for q in rt().sessions.active_quizzes.values()):
+            await safe_answer(query, "Answer your active quiz first!", show_alert=True)
+            return
+        st, _ = await rt().db.try_start_quiz(tid, bet)
+        if st != "ok":
+            await safe_answer(query, "Daily limit reached!" if st == "limit" else f"Need {format_bounty(bet)}.", show_alert=True)
+            return
+        item = random.choice(QUIZ_BANK[mode])
+        qid = gen_short_id("q")
+        mult = CONFIG["QUIZ_MULTIPLIERS"][mode]
+        rt().sessions.active_quizzes[qid] = {"id": qid, "uid": tid, "bet": bet, "mode": mode, "mult": mult, "ans": int(item["a"]), "options": item["o"], "q": item["q"], "created_at": time.monotonic()}
+        text = f"{header(QUIZ_MODE_ICON[mode], f'Anime Quiz · {mode.upper()} ({mult}×)')}\n{TOP_BAR}\n<b>{esc(item['q'])}</b>\n{MID_BAR}\nStake · <code>{format_bounty(bet)}</code> · Win <b>{format_bounty(bet * mult)}</b>"
+        rows = [[btn(f"{idx + 1}. {opt}", f"qz_ans_{qid}_{idx}")] for idx, opt in enumerate(item["o"])]
+        await safe_edit(update, context, text, kb(rows), "Quiz started")
+    elif data.startswith("dp_"):
+        bet = int(data[len("dp_") :])
+        st, _ = await rt().db.try_start_dice(tid, bet)
+        if st != "ok":
+            await safe_answer(query, "Daily limit reached!" if st == "limit" else f"Need {format_bounty(bet)}.", show_alert=True)
+            return
+        rolled = random.randint(1, 6)
+        updated = await rt().db.settle_dice(tid, bet, rolled)
+        payout = bet * rolled
+        text = (
+            f"{header('◈', f'Dice Result · {rolled}×')}\n{TOP_BAR}\n"
+            f"├─ Rolled · <b>{rolled}</b>\n"
+            f"├─ Stake  · <code>{format_bounty(bet)}</code>\n"
+            f"├─ Payout · <b>{format_bounty(payout)}</b>\n"
+            f"└─ Bounty · <code>{format_bounty(updated['balance'])}</code>"
+        )
+        await safe_edit(update, context, text, kb([[btn("↻ Roll Again", "gm_dice"), btn("< MENU >", "act_home")]]), f"Rolled {rolled}!")
+    elif data.startswith("sl_"):
+        await _run_slots_spin(update, context, tid, int(data[len("sl_") :]), edit=True)
+    elif data.startswith("rl_"):
+        _, pick, bet_s = data.split("_")
+        await _run_roulette_spin(update, context, tid, pick, int(bet_s))
+    elif data.startswith("pg_a_"):
+        _, _, pid, idx_s = data.split("_")
+        pobj = rt().sessions.active_poneglyphs.get(pid)
+        if not pobj or pobj["uid"] != tid:
+            await safe_answer(query, "Cipher expired or not yours.", show_alert=True)
+            return
+        rt().sessions.active_poneglyphs.pop(pid, None)
+        right = int(idx_s) == pobj["ans"]
+        res = await rt().db.settle_poneglyph(tid, right)
+        text = (
+            f"{header('✦' if right else '✕', 'Poneglyph Decoded!' if right else 'Wrong Seal')}\n{TOP_BAR}\n"
+            f"Answer · <b>{esc(pobj['options'][pobj['ans']])}</b>\n"
+            f"Reward · <b>+{format_bounty(res['reward'])}</b> + <code>+{res['xp']} XP</code>\n"
+            f"Bounty · <code>{format_bounty(res['balance'])}</code>"
+        )
+        await safe_edit(update, context, text, kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]]), "Decoded!" if right else "Wrong!")
+    elif data.startswith("ttt_m_"):
+        _, _, gid, cell_s = data.split("_")
+        game = rt().sessions.active_ttt.get(gid)
+        if not game or game.get("winner") or game.get("draw"):
+            await safe_answer(query, "Game finished.", show_alert=True)
+            return
+        expected = game["p1Id"] if game["turn"] == 1 else game["p2Id"]
+        if tid != expected:
+            await safe_answer(query, "Not your turn!", show_alert=True)
+            return
+        cell = int(cell_s)
+        if game["board"][cell] != 0:
+            await safe_answer(query, "Cell taken.")
+            return
+        game["board"][cell] = game["turn"]
+        b = game["board"]
+        wins_lines = ((0,1,2),(3,4,5),(6,7,8),(0,3,6),(1,4,7),(2,5,8),(0,4,8),(2,4,6))
+        if any(b[a] == b[c] == b[d] == game["turn"] for a, c, d in wins_lines):
+            game["winner"] = game["p1Name"] if game["turn"] == 1 else game["p2Name"]
+            rt().sessions.active_ttt.pop(gid, None)
+            await rt().db.grant_minigame_reward(tid, "ttt", 2_500, 25, "Won Tic-Tac-Toe duel")
+        elif all(v != 0 for v in b):
+            game["draw"] = True
+            rt().sessions.active_ttt.pop(gid, None)
+        else:
+            game["turn"] = 2 if game["turn"] == 1 else 1
+        text, markup = build_ttt_board_view(game)
+        await safe_edit(update, context, text, markup, game["winner"] or ("Draw" if game["draw"] else "Move placed"))
     elif data.startswith("ref_rank_"):
         target_id = data[len("ref_rank_") :]
         text, markup = await build_rank_view(target_id)
@@ -4496,7 +5876,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "act_checkin":
         await _do_checkin(update, context, edit=True)
 
-    # 2) Leaderboard (4 Pages incl. Top 3 By Title) & Guide (4 Pages)
+    # 2) Leaderboard (5 Pages incl. Top 3 By Title & Boss) & Guide (4 Pages)
     elif data == "act_lb":
         text, markup = await build_leaderboard_view(1, tid)
         await safe_edit(update, context, text, markup, "Rankings")
@@ -4527,10 +5907,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await safe_answer(query, f"Card {cid}")
         await send_card_info_msg(update, context, cid)
 
-    # 4) 6-Category Store (Titles, Frames, Auras, Artifacts, Passes, Crates)
+    # 4) PRISM STORE (4 Core Categories: Titles, Frames, Auras, Boosters w/ Confirm)
     elif data in ("act_store", "st_home"):
         text, markup = build_store_home_view(u)
-        await safe_edit(update, context, text, markup, "Store")
+        await safe_edit(update, context, text, markup, "Prism Store")
     elif data.startswith("st_cat_"):
         cat_key = data[len("st_cat_") :]
         text, markup = build_store_cat_view(cat_key, u)
@@ -4539,6 +5919,27 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         _, _, cat_key, item_id = data.split("_", 3)
         text, markup = build_store_item_view(cat_key, item_id, u)
         await safe_edit(update, context, text, markup, "Item details")
+    elif data.startswith("st_cfm_"):
+        _, _, cat_key, item_id = data.split("_", 3)
+        item = find_store_item(cat_key, item_id)
+        if not item:
+            await safe_answer(query, "Item not found.", show_alert=True)
+            return
+        price_txt = f"{format_bounty(item['price'])} ({item['price_label']})" if item.get("price_label") else format_bounty(item["price"])
+        text = (
+            f"{header('⚡', 'Confirm Booster Purchase')}\n{TOP_BAR}\n"
+            f"├─ Item   · <b>{esc(item['name'])}</b> (+{item.get('xp_grant', 0)} XP)\n"
+            f"├─ Cost   · <code>{price_txt}</code>\n"
+            f"└─ Bounty · <code>{format_bounty(u['balance'])}</code>\n{MID_BAR}\n"
+            "<i>Confirm to apply instant XP to your level?</i>"
+        )
+        await safe_edit(
+            update,
+            context,
+            text,
+            kb([[btn("✦ Confirm Purchase", f"st_buy_{cat_key}_{item_id}")], [btn("✕ Cancel", f"st_itm_{cat_key}_{item_id}")]]),
+            "Confirm purchase",
+        )
     elif data.startswith("st_eq_"):
         _, _, cat_key, item_id = data.split("_", 3)
         updated = await rt().db.equip_cosmetic(tid, cat_key, item_id)
@@ -4553,6 +5954,23 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if not item:
             await safe_answer(query, "Item not found.", show_alert=True)
             return
+        if cat_key == "boosters":
+            status, updated = await rt().db.buy_booster(tid, item)
+            if status == "ok" and updated:
+                lv = get_level_info(updated["xp"])
+                await safe_edit(
+                    update,
+                    context,
+                    f"{header('⚡', 'XP Booster Applied!')}\n{TOP_BAR}\n"
+                    f"├─ Booster · <b>{esc(item['name'])}</b> (+{item['xp_grant']} XP)\n"
+                    f"├─ Level   · <b>Lv.{lv['level']}</b> ({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)\n"
+                    f"└─ Bounty  · <code>{format_bounty(updated['balance'])}</code>",
+                    kb([[btn("◆ Profile", "act_rank"), btn("‹ Boosters", "st_cat_boosters")]]),
+                    f"+{item['xp_grant']} XP!",
+                )
+            else:
+                await safe_answer(query, f"Need {format_bounty(item['price'])}.", show_alert=True)
+            return
         status, updated = await rt().db.buy_store_item(tid, cat_key, item)
         if status == "ok" and updated:
             text, markup = build_store_item_view(cat_key, item_id, updated)
@@ -4560,7 +5978,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         elif status == "already_owned":
             await safe_answer(query, "You already own this item.", show_alert=True)
         else:
-            await safe_answer(query, f"Need ${fmt(item['price'])}.", show_alert=True)
+            await safe_answer(query, f"Need {format_bounty(item['price'])}.", show_alert=True)
     elif data.startswith("st_open_"):
         crate_id = data[len("st_open_") :]
         status, result, updated = await rt().db.open_crate(tid, crate_id)
@@ -4780,25 +6198,35 @@ async def post_init(app: Application) -> None:
     await rt().db.init()
     commands = [
         BotCommand("start", "Open dashboard & inline menu"),
-        BotCommand("rank", "Profile card, rank & cards"),
-        BotCommand("cards", "View your card collection"),
-        BotCommand("cardinfo", "Inspect card details & artwork"),
-        BotCommand("auction", "Live card auctions & upload"),
-        BotCommand("store", "Titles, frames, auras & crates"),
-        BotCommand("guild", "Create or manage your guild"),
-        BotCommand("checkin", "Claim daily reward & streak"),
-        BotCommand("bal", "Wallet, quotas & vault"),
-        BotCommand("leaderboard", "Top Rich, Guilds, Level & Titles"),
-        BotCommand("dice", "Roll 1x–6x dice wager"),
-        BotCommand("jackpot", "Spin 3-reel jackpot"),
-        BotCommand("quiz", "Anime trivia wager"),
-        BotCommand("bid", "Play 3x3 Mines"),
-        BotCommand("attack", "Challenge player to 5-round attack"),
-        BotCommand("transfer", "Send coins with 5% tax"),
-        BotCommand("notify", "Toggle auction DM drop alerts"),
-        BotCommand("history", "SQLite transaction ledger"),
+        BotCommand("menu", "Main button-driven menu"),
+        BotCommand("rank", "Profile card, faction & stats"),
+        BotCommand("wanted", "One Piece Wanted Poster"),
+        BotCommand("switch", "Switch faction (-10% · 24h cd)"),
+        BotCommand("store", "Prism Store (Titles/Frames/Auras/XP)"),
+        BotCommand("inv", "Inventory & owned items"),
+        BotCommand("equip", "Equip or unequip gear"),
+        BotCommand("guild", "Create or manage your crew/guild"),
+        BotCommand("games", "Games & World Boss hub"),
+        BotCommand("mine", "Button-first Mines / Bid"),
+        BotCommand("quiz", "Button-first anime quiz"),
+        BotCommand("hunt", "Cooldown bounty hunt"),
+        BotCommand("lost", "Risk/reward lost expedition"),
+        BotCommand("dice", "Dice wager (button stakes)"),
+        BotCommand("slots", "Grand Line 3-reel slots"),
+        BotCommand("roulette", "Crimson/Obsidian/Gold roulette"),
+        BotCommand("poneglyph", "Decode ancient cipher"),
+        BotCommand("wordgrid", "Word scramble puzzle"),
+        BotCommand("ttt", "Reply-based Tic-Tac-Toe"),
+        BotCommand("boss", "Strike active World Boss"),
+        BotCommand("bosslb", "Boss damage rankings"),
+        BotCommand("cards", "Card collection"),
+        BotCommand("cardinfo", "Card details & artwork"),
+        BotCommand("auction", "Live card auctions"),
+        BotCommand("attack", "Reply-based PvP duel"),
+        BotCommand("leaderboard", "Rich, Guild, Lv, Titles & Boss"),
+        BotCommand("checkin", "Daily reward & streak"),
+        BotCommand("notify", "Toggle auction alerts"),
         BotCommand("trade", "Card trading (Coming Soon)"),
-        BotCommand("guide", "Commands & rules"),
         BotCommand("admin", "Admin panel & permissions"),
     ]
     try:
@@ -4830,8 +6258,13 @@ def build_application(settings: Settings) -> Application:
     )
 
     handlers: list[tuple[str | tuple[str, ...], Callable[..., Awaitable[Any]]]] = [
-        ("start", cmd_start),
+        (("start", "menu"), cmd_start),
         (("rank", "profile"), cmd_rank),
+        ("wanted", cmd_wanted),
+        ("switch", cmd_switch),
+        (("inv", "inventory"), cmd_inv),
+        ("equip", cmd_equip),
+        ("games", cmd_games),
         (("bal", "balance", "wallet"), cmd_bal),
         ("history", cmd_history),
         (("cards", "mycards"), cmd_cards),
@@ -4844,8 +6277,17 @@ def build_application(settings: Settings) -> Application:
         (("guide", "help"), cmd_guide),
         ("dice", cmd_dice),
         ("jackpot", cmd_jackpot),
+        ("slots", cmd_slots),
+        ("roulette", cmd_roulette),
+        ("hunt", cmd_hunt),
+        ("lost", cmd_lost),
+        ("poneglyph", cmd_poneglyph),
+        ("wordgrid", cmd_wordgrid),
+        ("ttt", cmd_ttt),
+        ("boss", cmd_boss),
+        ("bosslb", cmd_bosslb),
         ("quiz", cmd_quiz),
-        ("bid", cmd_bid),
+        (("bid", "mine"), cmd_bid),
         ("attack", cmd_attack),
         ("transfer", cmd_transfer),
         (("store", "shop"), cmd_store),
