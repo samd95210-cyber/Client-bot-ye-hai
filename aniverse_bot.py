@@ -850,6 +850,12 @@ CREATE TABLE IF NOT EXISTS custom_store_items (
     created_by      TEXT,
     created_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS active_chats (
+    chat_id         TEXT PRIMARY KEY,
+    chat_title      TEXT,
+    updated_at      TEXT NOT NULL
+);
 """
 
 
@@ -1124,6 +1130,23 @@ class SQLiteDatabase:
                 conn.execute("UPDATE users SET notify_opt_in = ?, updated_at = ? WHERE telegram_id = ?", (nxt, self._ts(), tid))
                 return bool(nxt)
 
+        return await asyncio.to_thread(_run)
+
+    async def record_active_chat(self, chat_id: str, title: str) -> None:
+        def _run() -> None:
+            with self._tx() as conn:
+                conn.execute(
+                    "INSERT INTO active_chats (chat_id, chat_title, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET chat_title = excluded.chat_title, updated_at = excluded.updated_at",
+                    (str(chat_id), str(title)[:64], self._ts()),
+                )
+        await asyncio.to_thread(_run)
+
+    async def get_all_active_chats(self) -> list[str]:
+        def _run() -> list[str]:
+            with self._lock:
+                rows = self._require_conn().execute("SELECT chat_id FROM active_chats").fetchall()
+                return [str(r[0]) for r in rows]
         return await asyncio.to_thread(_run)
 
     async def get_opt_in_user_ids(self, exclude_id: str | None = None, limit: int = 500) -> list[int]:
@@ -2163,6 +2186,43 @@ class SQLiteDatabase:
 
         return await asyncio.to_thread(_run)
 
+    async def admin_add_balance(
+        self,
+        target_id: str,
+        amount: int,
+        actor_id: str,
+        *,
+        name: str | None = None,
+        username: str | None = None,
+    ) -> dict[str, Any]:
+        """Owner-only atomic balance grant by Telegram ID (auto-creates row if user hasn't started yet)."""
+        tid = str(target_id).strip()
+        today, this_week, ts = get_today_ist(), get_week_key_ist(), self._ts()
+
+        def _run() -> dict[str, Any]:
+            with self._tx() as conn:
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone()
+                if row is None:
+                    safe_name = (name or f"User {tid}").strip()[:48] or f"User {tid}"
+                    conn.execute(
+                        "INSERT INTO users (telegram_id, name, username, balance, daily_date, weekly_key, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+                        (tid, safe_name, username, today, this_week, ts, ts),
+                    )
+                elif name or username:
+                    conn.execute(
+                        "UPDATE users SET name = COALESCE(?, name), username = COALESCE(?, username), updated_at = ? WHERE telegram_id = ?",
+                        (name, username, ts, tid),
+                    )
+                conn.execute(
+                    "UPDATE users SET balance = balance + ?, updated_at = ? WHERE telegram_id = ?",
+                    (int(amount), ts, tid),
+                )
+                self._log_txn(conn, "gift", tid, int(amount), note=f"Owner balance add (+{fmt(amount)}) by {actor_id}")
+                return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tid,)).fetchone())
+
+        return await asyncio.to_thread(_run)
+
     async def get_user_transactions(self, tid: str, limit: int = 8) -> list[dict[str, Any]]:
         def _run() -> list[dict[str, Any]]:
             with self._lock:
@@ -2830,29 +2890,55 @@ def build_auction_markup(
 
 
 async def publish_auction_to_channel(bot: Any, auc: dict[str, Any]) -> tuple[bool, str]:
-    """Auto-post published card auction with photo & live bid buttons to AUCTION_CHAT_ID."""
+    """Auto-post published card auction with photo & live bid buttons to AUCTION_CHAT_ID and broadcast to active groups."""
     target_chat = await rt().db.get_auction_chat_id()
-    if not target_chat:
-        return False, "No AUCTION_CHAT_ID configured"
     caption = format_auction_caption(auc)
     markup = build_auction_markup(auc, show_back=False, is_manager=False)
-    try:
-        chat_ref: int | str = int(target_chat) if re.fullmatch(r"-?\d+", target_chat) else target_chat
-        if auc.get("card_photo"):
-            sent = await with_retry(
-                lambda: bot.send_photo(chat_id=chat_ref, photo=auc["card_photo"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=markup),
-                retries=1,
-            )
-        else:
-            sent = await with_retry(
-                lambda: bot.send_message(chat_id=chat_ref, text=caption, parse_mode=ParseMode.HTML, reply_markup=markup),
-                retries=1,
-            )
-        await rt().db.set_auction_channel_post(int(auc["id"]), str(sent.chat_id), sent.message_id)
-        return True, str(sent.chat_id)
-    except Exception as exc:
-        rt().log.warning("AUCTION_CHAT_ID post failed (%s): %s", target_chat, exc)
-        return False, str(exc)
+    
+    posted_main = False
+    main_chat_res = "No AUCTION_CHAT_ID configured"
+    
+    if target_chat:
+        try:
+            chat_ref: int | str = int(target_chat) if re.fullmatch(r"-?\d+", target_chat) else target_chat
+            if auc.get("card_photo"):
+                sent = await with_retry(
+                    lambda: bot.send_photo(chat_id=chat_ref, photo=auc["card_photo"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=markup),
+                    retries=1,
+                )
+            else:
+                sent = await with_retry(
+                    lambda: bot.send_message(chat_id=chat_ref, text=caption, parse_mode=ParseMode.HTML, reply_markup=markup),
+                    retries=1,
+                )
+            await rt().db.set_auction_channel_post(int(auc["id"]), str(sent.chat_id), sent.message_id)
+            posted_main = True
+            main_chat_res = str(sent.chat_id)
+        except Exception as exc:
+            rt().log.warning("AUCTION_CHAT_ID post failed (%s): %s", target_chat, exc)
+            main_chat_res = str(exc)
+
+    active_chats = await rt().db.get_all_active_chats()
+    for cid_str in active_chats:
+        if target_chat and str(cid_str) == str(target_chat):
+            continue
+        try:
+            chat_id_ref = int(cid_str) if re.fullmatch(r"-?\d+", cid_str) else cid_str
+            if auc.get("card_photo"):
+                await with_retry(
+                    lambda: bot.send_photo(chat_id=chat_id_ref, photo=auc["card_photo"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=markup),
+                    retries=1,
+                )
+            else:
+                await with_retry(
+                    lambda: bot.send_message(chat_id=chat_id_ref, text=caption, parse_mode=ParseMode.HTML, reply_markup=markup),
+                    retries=1,
+                )
+            await asyncio.sleep(0.04)
+        except Exception:
+            pass
+
+    return posted_main, main_chat_res
 
 
 async def sync_auction_channel_message(bot: Any, auc: dict[str, Any], *, closed_reason: str | None = None) -> None:
@@ -2986,17 +3072,17 @@ async def build_home_view(user: dict[str, Any], bot_username: str | None) -> tup
         f"{MID_BAR}\n"
         "<i>Use the buttons below to navigate.</i>"
     )
-    # Exact 9 buttons required by PRD §2
+    # Exact 9 buttons required by PRD §2 (with clean emojis)
     rows: list[list[InlineKeyboardButton]] = [
-        [btn("◆ Profile", "act_rank"), btn("⛨ Guild", "act_guild"), btn("ᛟ Auction", "act_auction")],
-        [btn("⚔ Games", "act_games"), btn("✦ Check In", "act_checkin"), btn("◇ Wallet", "act_bal")],
-        [btn("♛ Ranking", "act_lb"), btn("▤ Guide", "act_guide"), btn("◈ Store", "act_store")],
+        [btn("👤 Profile", "act_rank"), btn("🛡️ Guild", "act_guild"), btn("🔨 Auction", "act_auction")],
+        [btn("🎮 Games", "act_games"), btn("🎁 Check In", "act_checkin"), btn("💰 Wallet", "act_bal")],
+        [btn("🏆 Ranking", "act_lb"), btn("📖 Guide", "act_guide"), btn("🛍️ Store", "act_store")],
     ]
     return text, kb(rows)
 
 
 async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Profile card displaying exact top-section field order and unchanged lower section."""
+    """Profile card displaying numeric Telegram User ID, top-section fields, and full stats."""
     u = await rt().db.get_rank_snapshot(tid)
     lv = get_level_info(u["xp"])
     uname = f"@{esc(u['username'])}" if u.get("username") else "Not set"
@@ -3006,6 +3092,7 @@ async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
 
     text = (
         f"{wrap_frame(u['name'], u.get('equipped_frame'))}\n{TOP_BAR}\n"
+        f"├─ User ID    · <code>{esc(u['telegram_id'])}</code>\n"
         f"├─ Username   · {uname}\n"
         f"├─ Title      · {esc(get_display_title(u.get('equipped_title')))}\n"
         f"├─ World Rank · #{u['global_pos']} / {u['total_users']}\n"
@@ -3019,13 +3106,13 @@ async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"  {build_progress_bar(lv['currentXp'], lv['neededXp'])}\n"
         f"▸ Today · <code>{u['today_msgs']}</code> msgs ({t_rank})\n"
         f"▸ Week  · <code>{u['weekly_msgs_cur']}</code> msgs ({w_rank})\n{MID_BAR}\n"
-        f"<i>Aniverse Arena · SQLite 3 Live Profile</i>"
+        f"<i>Aniverse Arena · Tap User ID to copy</i>"
     )
     markup = kb([
-        [btn(f"◈ My Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("☠ Wanted Poster", "act_wanted")],
-        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")],
-        [btn("⇄ Faction", "act_switch"), btn("↻ Refresh", f"ref_rank_{tid}")],
-        back_row("act_home", "< Menu"),
+        [btn(f"🃏 My Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("🏴‍☠️ Wanted Poster", "act_wanted")],
+        [btn("🎒 Inventory", "act_inv"), btn("✨ Equip", "act_equip")],
+        [btn("🔄 Faction", "act_switch"), btn("↻ Refresh", f"ref_rank_{tid}")],
+        back_row("act_home", "‹ Menu"),
     ])
     return text, markup
 
@@ -3053,8 +3140,8 @@ async def build_wanted_poster_view(tid: str) -> tuple[str, InlineKeyboardMarkup]
         "╚══════════════════════╝"
     )
     return text, kb([
-        [btn("◆ Profile", "act_rank"), btn(f"◈ My Cards ({u['card_total']})", "act_cards_ALL_0")],
-        [btn("⇄ Switch Faction", "act_switch"), btn("< Menu", "act_home")],
+        [btn("👤 Profile", "act_rank"), btn(f"🃏 My Cards ({u['card_total']})", "act_cards_ALL_0")],
+        [btn("🔄 Switch Faction", "act_switch"), btn("‹ Menu", "act_home")],
     ])
 
 
@@ -3070,14 +3157,14 @@ def build_faction_switch_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMar
         for k in FACTION_ORDER
     ]
     text = (
-        f"{header('⇄', 'Faction Allegiance')}\n{TOP_BAR}\n"
+        f"{header('🔄', 'Faction Allegiance')}\n{TOP_BAR}\n"
         f"├─ Current  · {cur['icon']} <b>{cur['name']}</b>\n"
         f"├─ Bounty   · <code>{format_bounty(u['balance'])}</code>\n"
         f"├─ Penalty  · <b>-10%</b> (<code>-{format_bounty(penalty)}</code>)\n"
         f"└─ Cooldown · {cd_txt} (24h)\n{MID_BAR}\n" + "\n\n".join(blocks)
     )
     rows = [[btn(f"{FACTIONS[k]['icon']} Choose {FACTIONS[k]['name']}", f"sw_sel_{k}")] for k in FACTION_ORDER if k != cur["key"]]
-    rows.append(back_row("act_home", "< Back"))
+    rows.append(back_row("act_home", "‹ Back"))
     return text, kb(rows)
 
 
@@ -3087,7 +3174,7 @@ def build_faction_confirm_view(u: dict[str, Any], target_key: str) -> tuple[str,
     penalty = int(u["balance"] * CONFIG["FACTION_SWITCH_PENALTY"])
     after_bal = max(0, int(u["balance"]) - penalty)
     text = (
-        f"{header('⚠', 'Confirm Faction Switch')}\n{TOP_BAR}\n"
+        f"{header('⚠️', 'Confirm Faction Switch')}\n{TOP_BAR}\n"
         f"Switching: {cur['icon']} <b>{cur['name']}</b>  →  {nxt['icon']} <b>{nxt['name']}</b>\n{MID_BAR}\n"
         f"├─ Penalty (10%) · <code>-{format_bounty(penalty)}</code>\n"
         f"├─ After Switch  · <code>{format_bounty(after_bal)}</code>\n"
@@ -3095,8 +3182,8 @@ def build_faction_confirm_view(u: dict[str, Any], target_key: str) -> tuple[str,
         "<i>Are you certain you want to abandon your current banner?</i>"
     )
     return text, kb([
-        [btn(f"✦ Confirm {nxt['name']}", f"sw_cfm_{target_key}")],
-        [btn("✕ Cancel", "act_switch"), btn("< Menu", "act_home")],
+        [btn(f"✅ Confirm {nxt['name']}", f"sw_cfm_{target_key}")],
+        [btn("✕ Cancel", "act_switch"), btn("‹ Menu", "act_home")],
     ])
 
 
@@ -3104,9 +3191,10 @@ async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
     u = await rt().db.get_rank_snapshot(tid)
     vault = await rt().db.get_vault()
     text = (
-        f"{header('◇', 'Wallet')}\n{TOP_BAR}\n"
+        f"{header('💰', 'Wallet')}\n{TOP_BAR}\n"
+        f"├─ User ID · <code>{esc(u['telegram_id'])}</code>\n"
         f"├─ Balance · <code>{format_bounty(u['balance'])}</code>\n"
-        f"├─ Streak  · ✦ <code>{u['checkin_streak']}</code>d ({'Claimed' if u['daily_checked_in'] else 'Ready'})\n"
+        f"├─ Streak  · 🔥 <code>{u['checkin_streak']}</code>d ({'Claimed' if u['daily_checked_in'] else 'Ready'})\n"
         f"├─ Alerts  · {'ON' if u['notify_opt_in'] else 'OFF'}\n"
         f"└─ Vault   · <code>{format_bounty(vault)}</code>\n{MID_BAR}\n"
         f"▸ <b>Daily Attempts Left</b> <i>(resets in {get_time_until_midnight_ist()})</i>\n"
@@ -3116,9 +3204,9 @@ async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"└─ Attack  · <code>{max(0, CONFIG['ATTACK_DAILY_LIMIT'] - u['daily_attack_used'])}/{CONFIG['ATTACK_DAILY_LIMIT']}</code>"
     )
     return text, kb([
-        [btn("✦ Check In", "act_checkin"), btn("▤ History", "act_history")],
-        [btn("⛨ Guild", "act_guild"), btn(f"⌁ Alerts: {'ON' if u['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
-        [btn("↻ Refresh", "act_bal"), btn("< Menu", "act_home")],
+        [btn("🎁 Check In", "act_checkin"), btn("📜 History", "act_history")],
+        [btn("🛡️ Guild", "act_guild"), btn(f"🔔 Alerts: {'ON' if u['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
+        [btn("↻ Refresh", "act_bal"), btn("‹ Menu", "act_home")],
     ])
 
 
@@ -3203,21 +3291,21 @@ async def build_auction_hub_view(user_id: str) -> tuple[str, InlineKeyboardMarku
             for l in lots
         )
     rows: list[list[InlineKeyboardButton]] = [
-        [btn(f"◆ #{l['id']} [{l['card_id']}] {trim_name(l['card_name'], 13)} · {format_bounty(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")]
+        [btn(f"🔨 #{l['id']} [{l['card_id']}] {trim_name(l['card_name'], 13)} · {format_bounty(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")]
         for l in lots[:6]
     ]
     if can_manage:
-        rows.append([btn("✦ Upload New Auction (4-Step)", "wiz_start")])
-    rows.append([btn("◈ My Cards", "act_cards_ALL_0"), btn("↻ Refresh", "act_auction")])
-    rows.append(back_row("act_home", "< Menu"))
-    return f"{header('ᛟ', 'Live Auction Hall')}\n{TOP_BAR}\n{body}", kb(rows)
+        rows.append([btn("📤 Upload New Auction (4-Step)", "wiz_start")])
+    rows.append([btn("🃏 My Cards", "act_cards_ALL_0"), btn("↻ Refresh", "act_auction")])
+    rows.append(back_row("act_home", "‹ Menu"))
+    return f"{header('🔨', 'Live Auction Hall')}\n{TOP_BAR}\n{body}", kb(rows)
 
 
 def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     """STORE — 4 focused PRD categories: Titles, Frames, Auras, Boosters."""
     lv = get_level_info(u.get("xp", 0))
     text = (
-        f"{header('◈', 'Store')}\n{TOP_BAR}\n"
+        f"{header('🛍️', 'Store')}\n{TOP_BAR}\n"
         f"├─ Bounty · <code>{format_bounty(u['balance'])}</code>\n"
         f"├─ Level  · Lv.{lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
         f"├─ Title  · {esc(get_display_title(u.get('equipped_title')))}\n"
@@ -3225,16 +3313,16 @@ def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
         "<i>Select one of the 4 core store categories:</i>"
     )
     kb_rows = [
-        [btn("♛ Titles", "st_cat_titles"), btn("▣ Frames", "st_cat_frames")],
-        [btn("⟡ Auras", "st_cat_auras"), btn("⚡ Boosters", "st_cat_boosters")],
+        [btn("👑 Titles", "st_cat_titles"), btn("🖼️ Frames", "st_cat_frames")],
+        [btn("✨ Auras", "st_cat_auras"), btn("⚡ Boosters", "st_cat_boosters")],
     ]
     try:
         if RT and RT.settings.is_owner(u["telegram_id"]):
             kb_rows.append([btn("➕ Add Store Item", "store_add_prompt")])
     except Exception:
         pass
-    kb_rows.append([btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")])
-    kb_rows.append([btn("< Menu", "act_home")])
+    kb_rows.append([btn("🎒 Inventory", "act_inv"), btn("✨ Equip", "act_equip")])
+    kb_rows.append([btn("‹ Menu", "act_home")])
     return text, kb(kb_rows)
 
 
@@ -3341,15 +3429,15 @@ def build_inventory_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
 
     if not lines:
         text = (
-            f"{header('▣', 'Inventory')}\n{TOP_BAR}\n"
+            f"{header('🎒', 'Inventory')}\n{TOP_BAR}\n"
             "<i>Your inventory is empty right now.</i>\n\n"
             "Visit the <b>Store</b> to unlock Titles, Frames, Auras, and XP Boosters!"
         )
-        return text, kb([[btn("◈ Open Store", "act_store")], back_row("act_home", "< Menu")])
+        return text, kb([[btn("🛍️ Open Store", "act_store")], back_row("act_home", "‹ Menu")])
 
-    text = f"{header('▣', 'Inventory')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\n<i>Bounty · {format_bounty(u['balance'])}</i>"
-    rows.append([btn("⟡ Equip / Unequip", "act_equip"), btn("◈ Store", "act_store")])
-    rows.append([btn("◈ My Cards", "act_cards_ALL_0"), btn("< Menu", "act_home")])
+    text = f"{header('🎒', 'Inventory')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\n<i>Bounty · {format_bounty(u['balance'])}</i>"
+    rows.append([btn("✨ Equip / Unequip", "act_equip"), btn("🛍️ Store", "act_store")])
+    rows.append([btn("🃏 My Cards", "act_cards_ALL_0"), btn("‹ Menu", "act_home")])
     return text, kb(rows)
 
 
@@ -3368,20 +3456,20 @@ def build_equip_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
                 continue
             it = find_store_item(cat_key, iid)
             if it:
-                rows.append([btn(f"⟡ Equip {label}: {it['name']}", f"inv_eq_{cat_key}_{iid}")])
+                rows.append([btn(f"✨ Equip {label}: {it['name']}", f"inv_eq_{cat_key}_{iid}")])
 
     if not rows:
         return (
-            f"{header('⟡', 'Equip')}\n{TOP_BAR}\n<i>You do not own any equippable Titles, Frames, or Auras yet.</i>",
-            kb([[btn("◈ Open Store", "act_store")], back_row("act_home", "< Menu")]),
+            f"{header('✨', 'Equip')}\n{TOP_BAR}\n<i>You do not own any equippable Titles, Frames, or Auras yet.</i>",
+            kb([[btn("🛍️ Open Store", "act_store")], back_row("act_home", "‹ Menu")]),
         )
     text = (
-        f"{header('⟡', 'Equip')}\n{TOP_BAR}\n"
+        f"{header('✨', 'Equip')}\n{TOP_BAR}\n"
         f"├─ Title · {esc(get_display_title(u.get('equipped_title')))}\n"
         f"├─ Frame · {esc(u.get('equipped_frame') or 'Default')}\n"
         f"└─ Aura  · {esc(get_display_aura(u.get('equipped_aura')))}"
     )
-    rows.append([btn("▣ Inventory", "act_inv"), btn("< Menu", "act_home")])
+    rows.append([btn("🎒 Inventory", "act_inv"), btn("‹ Menu", "act_home")])
     return text, kb(rows)
 
 
@@ -3396,88 +3484,88 @@ async def build_games_hub_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMa
         "<i>Pick a mode below — every game supports button controls:</i>"
     )
     return text, kb([
-        [btn("◆ Mine / Bid", "gm_mine"), btn("⟡ Quiz", "gm_quiz")],
-        [btn("☠ Hunt", "gm_hunt"), btn("⌁ Lost Island", "gm_lost")],
-        [btn("◈ Dice", "gm_dice"), btn("✦ Slots", "gm_slots")],
-        [btn("◇ Roulette", "gm_roulette"), btn("ᛟ Poneglyph", "gm_poneglyph")],
-        [btn("▣ WordGrid", "gm_wordgrid"), btn("⚔ Strike Boss", "boss_view")],
-        [btn("♛ Boss Ranks", "lb_p_5"), btn("< Menu", "act_home")],
+        [btn("💣 Mine / Bid", "gm_mine"), btn("🎯 Quiz", "gm_quiz")],
+        [btn("🏹 Hunt", "gm_hunt"), btn("🏝️ Lost Island", "gm_lost")],
+        [btn("🎲 Dice", "gm_dice"), btn("🎰 Slots", "gm_slots")],
+        [btn("🎡 Roulette", "gm_roulette"), btn("🗿 Poneglyph", "gm_poneglyph")],
+        [btn("🔤 WordGrid", "gm_wordgrid"), btn("👹 Strike Boss", "boss_view")],
+        [btn("🏆 Boss Ranks", "lb_p_5"), btn("‹ Menu", "act_home")],
     ])
 
 
 def build_mine_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     text = (
-        f"{header('◆', 'Mines / Bid · Setup')}\n{TOP_BAR}\n"
+        f"{header('💣', 'Mines / Bid · Setup')}\n{TOP_BAR}\n"
         f"Bounty · <code>{format_bounty(u['balance'])}</code>\n"
         "Choose difficulty & stake:\n"
-        "├─ ◇ SAFE  (1 bomb · +0.3×/gem)\n"
-        "├─ ◆ RISK  (2 bombs · +0.6×/gem)\n"
-        "└─ ◈ BLAZE (3 bombs · +1.0×/gem)"
+        "├─ 🟢 SAFE  (1 bomb · +0.3×/gem)\n"
+        "├─ 🟡 RISK  (2 bombs · +0.6×/gem)\n"
+        "└─ 🔥 BLAZE (3 bombs · +1.0×/gem)"
     )
     return text, kb([
-        [btn("◇ SAFE 1k", "mp_easy_1000"), btn("◇ SAFE 5k", "mp_easy_5000"), btn("◇ SAFE 10k", "mp_easy_10000")],
-        [btn("◆ RISK 5k", "mp_medium_5000"), btn("◆ RISK 10k", "mp_medium_10000"), btn("◆ RISK 25k", "mp_medium_25000")],
-        [btn("◈ BLAZE 5k", "mp_hard_5000"), btn("◈ BLAZE 25k", "mp_hard_25000"), btn("◈ BLAZE 50k", "mp_hard_50000")],
-        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
+        [btn("🟢 SAFE 1k", "mp_easy_1000"), btn("🟢 SAFE 5k", "mp_easy_5000"), btn("🟢 SAFE 10k", "mp_easy_10000")],
+        [btn("🟡 RISK 5k", "mp_medium_5000"), btn("🟡 RISK 10k", "mp_medium_10000"), btn("🟡 RISK 25k", "mp_medium_25000")],
+        [btn("🔥 BLAZE 5k", "mp_hard_5000"), btn("🔥 BLAZE 25k", "mp_hard_25000"), btn("🔥 BLAZE 50k", "mp_hard_50000")],
+        [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
     ])
 
 
 def build_quiz_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     left = max(0, CONFIG["QUIZ_DAILY_LIMIT"] - int(u.get("daily_quiz_used", 0)))
     text = (
-        f"{header('⟡', 'Anime Quiz · Setup')}\n{TOP_BAR}\n"
+        f"{header('🎯', 'Anime Quiz · Setup')}\n{TOP_BAR}\n"
         f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['QUIZ_DAILY_LIMIT']}</code>\n"
         "Pick difficulty & stake:\n"
-        "├─ ◇ EASY (2×) · ◆ MEDIUM (3×) · ◈ HARD (4×)\n"
+        "├─ 🟢 EASY (2×) · 🟡 MEDIUM (3×) · 🔴 HARD (4×)\n"
         "└─ <i>Rule: Only the player who starts a quiz can answer it.</i>"
     )
     return text, kb([
-        [btn("◇ EASY 1k", "qp_easy_1000"), btn("◇ EASY 5k", "qp_easy_5000"), btn("◇ EASY 10k", "qp_easy_10000")],
-        [btn("◆ MED 5k", "qp_medium_5000"), btn("◆ MED 10k", "qp_medium_10000"), btn("◆ MED 25k", "qp_medium_25000")],
-        [btn("◈ HARD 5k", "qp_hard_5000"), btn("◈ HARD 10k", "qp_hard_10000"), btn("◈ HARD 25k", "qp_hard_25000")],
-        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
+        [btn("🟢 EASY 1k", "qp_easy_1000"), btn("🟢 EASY 5k", "qp_easy_5000"), btn("🟢 EASY 10k", "qp_easy_10000")],
+        [btn("🟡 MED 5k", "qp_medium_5000"), btn("🟡 MED 10k", "qp_medium_10000"), btn("🟡 MED 25k", "qp_medium_25000")],
+        [btn("🔴 HARD 5k", "qp_hard_5000"), btn("🔴 HARD 10k", "qp_hard_10000"), btn("🔴 HARD 25k", "qp_hard_25000")],
+        [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
     ])
 
 
 def build_dice_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     left = max(0, CONFIG["DICE_DAILY_LIMIT"] - int(u.get("daily_dice_used", 0)))
     text = (
-        f"{header('◈', 'Dice Wager · Setup')}\n{TOP_BAR}\n"
+        f"{header('🎲', 'Dice Wager · Setup')}\n{TOP_BAR}\n"
         f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['DICE_DAILY_LIMIT']}</code>\n"
         "<i>Pick a stake to roll 1×–6× multiplier:</i>"
     )
     return text, kb([
-        [btn("1k", "dp_1000"), btn("5k", "dp_5000"), btn("10k", "dp_10000")],
-        [btn("25k", "dp_25000"), btn("50k", "dp_50000"), btn("100k", "dp_100000")],
-        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
+        [btn("🎲 1k", "dp_1000"), btn("🎲 5k", "dp_5000"), btn("🎲 10k", "dp_10000")],
+        [btn("🎲 25k", "dp_25000"), btn("🎲 50k", "dp_50000"), btn("🎲 100k", "dp_100000")],
+        [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
     ])
 
 
 def build_slots_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     left = max(0, CONFIG["SLOTS_DAILY_LIMIT"] - int(u.get("daily_slots_used", 0)))
     text = (
-        f"{header('✦', 'Grand Line Slots')}\n{TOP_BAR}\n"
+        f"{header('🎰', 'Grand Line Slots')}\n{TOP_BAR}\n"
         f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['SLOTS_DAILY_LIMIT']}</code>\n"
         "3/3 match = <b>5×</b>  ·  2/3 match = <b>2×</b>"
     )
     return text, kb([
-        [btn("Spin 1k", "sl_1000"), btn("Spin 5k", "sl_5000"), btn("Spin 10k", "sl_10000")],
-        [btn("Spin 25k", "sl_25000"), btn("Spin 50k", "sl_50000")],
-        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
+        [btn("🎰 Spin 1k", "sl_1000"), btn("🎰 Spin 5k", "sl_5000"), btn("🎰 Spin 10k", "sl_10000")],
+        [btn("🎰 Spin 25k", "sl_25000"), btn("🎰 Spin 50k", "sl_50000")],
+        [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
     ])
 
 
 def build_roulette_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     left = max(0, CONFIG["ROULETTE_DAILY_LIMIT"] - int(u.get("daily_roulette_used", 0)))
     text = (
-        f"{header('◇', 'Crimson Roulette')}\n{TOP_BAR}\n"
+        f"{header('🎡', 'Crimson Roulette')}\n{TOP_BAR}\n"
         f"Bounty · <code>{format_bounty(u['balance'])}</code>  ·  Left <code>{left}/{CONFIG['ROULETTE_DAILY_LIMIT']}</code>\n"
         "Crimson (2×) · Obsidian (2×) · Gold Zero (10×)"
     )
     return text, kb([
-        [btn("◈ Crimson 5k", "rl_red_5000"), btn("◆ Obsidian 5k", "rl_black_5000"), btn("♛ Gold 5k", "rl_gold_5000")],
-        [btn("◈ Crimson 25k", "rl_red_25000"), btn("◆ Obsidian 25k", "rl_black_25000"), btn("♛ Gold 10k", "rl_gold_10000")],
-        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
+        [btn("🔴 Crimson 5k", "rl_red_5000"), btn("⚫ Obsidian 5k", "rl_black_5000"), btn("🟡 Gold 5k", "rl_gold_5000")],
+        [btn("🔴 Crimson 25k", "rl_red_25000"), btn("⚫ Obsidian 25k", "rl_black_25000"), btn("🟡 Gold 10k", "rl_gold_10000")],
+        [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
     ])
 
 
@@ -3495,9 +3583,9 @@ def build_boss_view(boss: dict[str, Any], u: dict[str, Any]) -> tuple[str, Inlin
         f"└─ KO Bonus       · <code>+฿15,000</code> + <code>+80 XP</code>"
     )
     return text, kb([
-        [btn("⚔ Strike Boss!", "boss_hit")],
-        [btn("♛ Boss Rankings", "lb_p_5"), btn("↻ Refresh", "boss_view")],
-        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
+        [btn("⚔️ Strike Boss!", "boss_hit")],
+        [btn("🏆 Boss Rankings", "lb_p_5"), btn("↻ Refresh", "boss_view")],
+        [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
     ])
 
 
@@ -3527,14 +3615,14 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
     next_p = 1 if page == 5 else page + 1
     markup = kb([
         [
-            btn(f"{'• ' if page == 1 else ''}Rich", "lb_p_1"),
-            btn(f"{'• ' if page == 2 else ''}Guild", "lb_p_2"),
-            btn(f"{'• ' if page == 3 else ''}Lv", "lb_p_3"),
-            btn(f"{'• ' if page == 4 else ''}Titles", "lb_p_4"),
-            btn(f"{'• ' if page == 5 else ''}Boss", "lb_p_5"),
+            btn(f"{'• ' if page == 1 else ''}💰 Rich", "lb_p_1"),
+            btn(f"{'• ' if page == 2 else ''}🛡️ Guild", "lb_p_2"),
+            btn(f"{'• ' if page == 3 else ''}⚡ Lv", "lb_p_3"),
+            btn(f"{'• ' if page == 4 else ''}👑 Titles", "lb_p_4"),
+            btn(f"{'• ' if page == 5 else ''}👹 Boss", "lb_p_5"),
         ],
         [btn("‹ Prev", f"lb_p_{prev_p}"), btn(f"Page {page}/5", f"lb_p_{page}"), btn("Next ›", f"lb_p_{next_p}")],
-        back_row("act_home", "< Menu"),
+        back_row("act_home", "‹ Menu"),
     ])
     ts = get_timestamp_ist()
     if page == 1:
@@ -3738,14 +3826,14 @@ async def build_admin_home_view(user_id: str) -> tuple[str, InlineKeyboardMarkup
     )
     rows: list[list[InlineKeyboardButton]] = []
     if is_owner or await has_perm(user_id, "auction"):
-        rows.append([btn("✦ Upload Auction Card", "wiz_start"), btn("◆ Manage Lots", "adm_lots")])
+        rows.append([btn("📤 Upload Auction Card", "wiz_start"), btn("🔨 Manage Lots", "adm_lots")])
     if is_owner:
-        rows.append([btn("⛨ Manage Admins & Perms", "adm_admins")])
-        rows.append([btn("⌁ Set Auction Chat ID", "adm_setchat"), btn(f"⌁ Alerts: {'ON' if notify_on else 'OFF'}", "adm_tognotify")])
+        rows.append([btn("💰 Add Balance (Owner)", "adm_addbal"), btn("👮 Manage Admins", "adm_admins")])
+        rows.append([btn("📢 Set Auction Chat", "adm_setchat"), btn(f"🔔 Alerts: {'ON' if notify_on else 'OFF'}", "adm_tognotify")])
     if is_owner or await has_perm(user_id, "notify"):
-        rows.append([btn("▸ Broadcast Alert", "adm_broadcast")])
+        rows.append([btn("📨 Broadcast Alert", "adm_broadcast")])
     if is_owner or await has_perm(user_id, "stats"):
-        rows.append([btn("▤ SQLite Stats", "adm_stats")])
+        rows.append([btn("📊 SQLite Stats", "adm_stats")])
     rows.append(back_row("act_home", "‹ Back to Menu"))
     return text, kb(rows)
 
@@ -4970,8 +5058,104 @@ async def cmd_gift(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context,
         f"{header('🎁', 'Staff Gift Issued')}\n{MID_BAR}\n"
         f"├─ To      · <b>{esc(trim_name(updated['name'], 16))}</b>\n"
-        f"├─ Granted · <code>+${fmt(amount)}</code>\n"
-        f"└─ Balance · <code>${fmt(updated['balance'])}</code>",
+        f"├─ User ID · <code>{esc(updated['telegram_id'])}</code>\n"
+        f"├─ Granted · <code>+{format_bounty(amount)}</code>\n"
+        f"└─ Balance · <code>{format_bounty(updated['balance'])}</code>",
+    )
+
+
+async def cmd_addbal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only balance add by numeric User ID, @username, or replying to a user's message."""
+    if not allow_cmd(update):
+        return
+    actor = await rt().db.get_user(update.effective_user)
+    if not rt().settings.is_owner(actor["telegram_id"]):
+        await safe_reply(update, context, "🔒 Owner-only command.")
+        return
+
+    msg = update.effective_message
+    args = list(context.args or [])
+    target_id: str | None = None
+    target_name: str | None = None
+    target_username: str | None = None
+    amount_raw: str | None = None
+
+    replied = msg.reply_to_message.from_user if (msg and msg.reply_to_message and msg.reply_to_message.from_user and not msg.reply_to_message.from_user.is_bot) else None
+
+    if len(args) >= 2:
+        first = args[0].strip()
+        amount_raw = args[1].strip()
+        if first.startswith("@"):
+            found = await rt().db.find_user_by_username(first)
+            if not found:
+                await safe_reply(update, context, f"⚠️ User <code>{esc(first)}</code> not found in database. Use their numeric Telegram ID or reply to them.")
+                return
+            target_id = found["telegram_id"]
+            target_name = found["name"]
+            target_username = found.get("username")
+        elif re.fullmatch(r"\d{5,20}", first):
+            target_id = first
+            existing = await rt().db.find_user_by_id(first)
+            if existing:
+                target_name = existing["name"]
+                target_username = existing.get("username")
+        else:
+            await safe_reply(
+                update,
+                context,
+                "ℹ️ Usage:\n"
+                "▸ Reply to a user: <code>/addbal 50000</code>\n"
+                "▸ By User ID: <code>/addbal 123456789 50000</code>\n"
+                "▸ By Username: <code>/addbal @user 50000</code>",
+            )
+            return
+    elif len(args) == 1 and replied is not None:
+        amount_raw = args[0].strip()
+        u_rep = await rt().db.get_user(replied)
+        target_id = u_rep["telegram_id"]
+        target_name = u_rep["name"]
+        target_username = u_rep.get("username")
+    else:
+        await safe_reply(
+            update,
+            context,
+            f"{header('💰', 'Owner Balance Add')}\n{MID_BAR}\n"
+            "Add balance directly to any player:\n"
+            "▸ Reply to user: <code>/addbal 50000</code>\n"
+            "▸ By User ID: <code>/addbal 123456789 50000</code>\n"
+            "▸ By Username: <code>/addbal @user 50000</code>",
+        )
+        return
+
+    amount = is_valid_int_amount(amount_raw)
+    if amount is None:
+        await safe_reply(update, context, "⚠️ Enter a valid positive whole amount (e.g. <code>50000</code>).")
+        return
+
+    updated = await rt().db.admin_add_balance(
+        target_id,
+        amount,
+        actor["telegram_id"],
+        name=target_name,
+        username=target_username,
+    )
+    await safe_reply(
+        update,
+        context,
+        f"{header('💰', 'Owner Balance Added')}\n{TOP_BAR}\n"
+        f"├─ To      · <b>{esc(trim_name(updated['name'], 18))}</b>\n"
+        f"├─ User ID · <code>{esc(updated['telegram_id'])}</code>\n"
+        f"├─ Added   · <b>+{format_bounty(amount)}</b>\n"
+        f"└─ Balance · <code>{format_bounty(updated['balance'])}</code>",
+        kb([[btn("💰 Admin Panel", "adm_home"), btn("‹ Menu", "act_home")]]),
+    )
+    await safe_dm(
+        context.bot,
+        updated["telegram_id"],
+        f"{header('💰', 'Balance Received')}\n{MID_BAR}\n"
+        f"The bot owner added <b>+{format_bounty(amount)}</b> to your account!\n"
+        f"New Balance · <code>{format_bounty(updated['balance'])}</code>",
+        kb([[btn("💰 Open Wallet", "act_bal"), btn("‹ Menu", "act_home")]]),
     )
 
 
@@ -5138,6 +5322,60 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
                 return
             await rt().db.add_custom_store_item(cat, item_id, name, emoji, tier, price, desc, tid)
             await safe_reply(update, context, f"✅ Store item <b>{esc(name)}</b> ({esc(emoji)}) added successfully to category <code>{esc(cat)}</code>!", kb([back_row("st_home", "‹ Store")]))
+            return
+
+        if kind == "owner_add_bal":
+            if not rt().settings.is_owner(tid):
+                return
+            parts = raw.split()
+            if len(parts) < 2:
+                await safe_reply(
+                    update,
+                    context,
+                    "⚠️ Format: <code>&lt;user_id or @username&gt; &lt;amount&gt;</code>\nExample: <code>123456789 50000</code>",
+                    kb([back_row("adm_home", "‹ Admin")]),
+                )
+                return
+            who, amt_raw = parts[0].strip(), parts[1].strip()
+            amt = is_valid_int_amount(amt_raw)
+            if amt is None:
+                await safe_reply(update, context, "⚠️ Invalid amount. Enter a positive whole number.", kb([back_row("adm_home", "‹ Admin")]))
+                return
+            t_name: str | None = None
+            t_uname: str | None = None
+            if who.startswith("@"):
+                found = await rt().db.find_user_by_username(who)
+                if not found:
+                    await safe_reply(update, context, f"⚠️ User <code>{esc(who)}</code> not found. Use numeric User ID instead.", kb([back_row("adm_home", "‹ Admin")]))
+                    return
+                t_id, t_name, t_uname = found["telegram_id"], found["name"], found.get("username")
+            elif re.fullmatch(r"\d{5,20}", who):
+                t_id = who
+                found = await rt().db.find_user_by_id(who)
+                if found:
+                    t_name, t_uname = found["name"], found.get("username")
+            else:
+                await safe_reply(update, context, "⚠️ Provide a numeric Telegram ID or <code>@username</code>.", kb([back_row("adm_home", "‹ Admin")]))
+                return
+            updated = await rt().db.admin_add_balance(t_id, amt, tid, name=t_name, username=t_uname)
+            await safe_reply(
+                update,
+                context,
+                f"{header('💰', 'Owner Balance Added')}\n{TOP_BAR}\n"
+                f"├─ To      · <b>{esc(trim_name(updated['name'], 18))}</b>\n"
+                f"├─ User ID · <code>{esc(updated['telegram_id'])}</code>\n"
+                f"├─ Added   · <b>+{format_bounty(amt)}</b>\n"
+                f"└─ Balance · <code>{format_bounty(updated['balance'])}</code>",
+                kb([back_row("adm_home", "‹ Back to Admin")]),
+            )
+            await safe_dm(
+                context.bot,
+                updated["telegram_id"],
+                f"{header('💰', 'Balance Received')}\n{MID_BAR}\n"
+                f"The bot owner added <b>+{format_bounty(amt)}</b> to your account!\n"
+                f"New Balance · <code>{format_bounty(updated['balance'])}</code>",
+                kb([[btn("💰 Open Wallet", "act_bal"), btn("‹ Menu", "act_home")]]),
+            )
             return
 
     # 2) Active 4-step Auction Upload Wizard
@@ -5452,6 +5690,19 @@ async def _handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_T
     if data == "adm_admins":
         text, markup = await build_admin_list_view()
         await safe_edit(update, context, text, markup, "Admins")
+    elif data == "adm_addbal":
+        rt().sessions.input_prompts[tid] = {"kind": "owner_add_bal", "created_at": time.monotonic()}
+        await safe_edit(
+            update,
+            context,
+            f"{header('💰', 'Owner Add Balance')}\n{MID_BAR}\n"
+            "Send <code>&lt;user_id or @username&gt; &lt;amount&gt;</code> in chat.\n"
+            "Example: <code>123456789 50000</code>\n\n"
+            "<i>You can also reply directly to any user with</i> <code>/addbal 50000</code>.\n"
+            "<i>Type <code>cancel</code> to abort.</i>",
+            kb([[btn("✕ Cancel", "adm_home")]]),
+            "Waiting for ID & amount…",
+        )
     elif data == "adm_addprompt":
         rt().sessions.input_prompts[tid] = {"kind": "add_admin", "created_at": time.monotonic()}
         await safe_edit(update, context, f"{header('👮', 'Add Bot Admin')}\n{MID_BAR}\nSend the player's <code>@username</code> or numeric Telegram ID (or <code>cancel</code>).", kb([[btn("✕ Cancel", "adm_admins")]]), "Waiting for ID…")
@@ -5577,10 +5828,10 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
         )
         return
 
-    # STRICT OWNER-ONLY AUCTION DELETE (admins are explicitly blocked)
+    # OWNER OR ADMIN AUCTION DELETE
     if data.startswith("auc_del_"):
-        if not is_owner:
-            await safe_answer(query, "Owner-only action. Admins cannot delete auctions.", show_alert=True)
+        if not is_owner and not is_mgr:
+            await safe_answer(query, "Permission denied. Only Owner and authorized Auction Admins can delete auctions.", show_alert=True)
             return
         lot_id = int(data.split("_")[-1])
         await safe_edit(
@@ -5595,8 +5846,8 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
         return
 
     if data.startswith("auc_delcfm_"):
-        if not is_owner:
-            await safe_answer(query, "Owner-only action. Admins cannot delete auctions.", show_alert=True)
+        if not is_owner and not is_mgr:
+            await safe_answer(query, "Permission denied. Only Owner and authorized Auction Admins can delete auctions.", show_alert=True)
             return
         lot_id = int(data.split("_")[-1])
         ok, deleted = await rt().db.delete_auction(lot_id)
@@ -5604,13 +5855,15 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
             await safe_answer(query, "Lot not found.", show_alert=True)
             return
         await sync_auction_channel_message(context.bot, deleted, closed_reason="cancelled")
+        actor_title = "Bot Owner" if is_owner else "Auction Admin"
         await safe_edit(
             update,
             context,
-            f"☠ Auction Lot <code>#{lot_id}</code> permanently deleted by Bot Owner.",
+            f"☠ Auction Lot <code>#{lot_id}</code> permanently deleted by {actor_title}.",
             kb([[btn("‹ Auctions", "act_auction"), btn("< Menu", "act_home")]]),
             "Deleted",
         )
+        return
 
 
 async def _handle_guild_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str, tid: str) -> None:
@@ -6335,37 +6588,38 @@ async def periodic_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def post_init(app: Application) -> None:
     await rt().db.init()
     commands = [
-        BotCommand("start", "Open dashboard & inline menu"),
-        BotCommand("menu", "Main button-driven menu"),
-        BotCommand("rank", "Profile card, faction & stats"),
-        BotCommand("wanted", "One Piece Wanted Poster"),
-        BotCommand("switch", "Switch faction (-10% · 24h cd)"),
-        BotCommand("store", "Store (Titles, Frames, Auras, Boosters)"),
-        BotCommand("inv", "Inventory & owned items"),
-        BotCommand("equip", "Equip or unequip gear"),
-        BotCommand("guild", "Create or manage your guild"),
-        BotCommand("games", "Games & World Boss hub"),
-        BotCommand("mine", "Button-first Mines / Bid"),
-        BotCommand("quiz", "Button-first anime quiz"),
-        BotCommand("hunt", "Cooldown bounty hunt"),
-        BotCommand("lost", "Risk/reward Lost Island"),
-        BotCommand("dice", "Dice wager (button stakes)"),
-        BotCommand("slots", "Grand Line 3-reel slots"),
-        BotCommand("roulette", "Crimson/Obsidian/Gold roulette"),
-        BotCommand("poneglyph", "Decode ancient cipher"),
-        BotCommand("wordgrid", "Word scramble puzzle"),
-        BotCommand("ttt", "Reply-based Tic-Tac-Toe"),
-        BotCommand("boss", "Strike active World Boss"),
-        BotCommand("bosslb", "Boss damage rankings"),
-        BotCommand("cards", "Card collection"),
-        BotCommand("cardinfo", "Card details & artwork"),
-        BotCommand("auction", "Live card auctions"),
-        BotCommand("attack", "Reply-based PvP duel"),
-        BotCommand("leaderboard", "Rich, Guild, Lv, Titles & Boss"),
-        BotCommand("checkin", "Daily reward & streak"),
-        BotCommand("notify", "Toggle auction alerts"),
-        BotCommand("trade", "Card trading (Coming Soon)"),
-        BotCommand("admin", "Admin panel & permissions"),
+        BotCommand("start", "🚀 Open dashboard & inline menu"),
+        BotCommand("menu", "📋 Main button-driven menu"),
+        BotCommand("rank", "👤 Profile card, ID, faction & stats"),
+        BotCommand("wanted", "🏴‍☠️ One Piece Wanted Poster"),
+        BotCommand("switch", "🔄 Switch faction (-10% · 24h cd)"),
+        BotCommand("store", "🛍️ Store (Titles, Frames, Auras, Boosters)"),
+        BotCommand("inv", "🎒 Inventory & owned items"),
+        BotCommand("equip", "✨ Equip or unequip gear"),
+        BotCommand("guild", "🛡️ Create or manage your guild"),
+        BotCommand("games", "🎮 Games & World Boss hub"),
+        BotCommand("mine", "💣 Button-first Mines / Bid"),
+        BotCommand("quiz", "🎯 Button-first anime quiz"),
+        BotCommand("hunt", "🏹 Cooldown bounty hunt"),
+        BotCommand("lost", "🏝️ Risk/reward Lost Island"),
+        BotCommand("dice", "🎲 Dice wager (button stakes)"),
+        BotCommand("slots", "🎰 Grand Line 3-reel slots"),
+        BotCommand("roulette", "🎡 Crimson/Obsidian/Gold roulette"),
+        BotCommand("poneglyph", "🗿 Decode ancient cipher"),
+        BotCommand("wordgrid", "🔤 Word scramble puzzle"),
+        BotCommand("ttt", "⭕ Reply-based Tic-Tac-Toe"),
+        BotCommand("boss", "👹 Strike active World Boss"),
+        BotCommand("bosslb", "🏆 Boss damage rankings"),
+        BotCommand("cards", "🃏 Card collection"),
+        BotCommand("cardinfo", "🔍 Card details & artwork"),
+        BotCommand("auction", "🔨 Live card auctions"),
+        BotCommand("attack", "⚔️ Reply-based PvP duel"),
+        BotCommand("leaderboard", "👑 Rich, Guild, Lv, Titles & Boss"),
+        BotCommand("checkin", "🎁 Daily reward & streak"),
+        BotCommand("notify", "🔔 Toggle auction alerts"),
+        BotCommand("trade", "🔁 Card trading (Coming Soon)"),
+        BotCommand("addbal", "💰 Owner: add balance to user"),
+        BotCommand("admin", "⚙️ Admin panel & permissions"),
     ]
     try:
         await app.bot.set_my_commands(commands)
@@ -6432,6 +6686,7 @@ def build_application(settings: Settings) -> Application:
         ("guild", cmd_guild),
         ("trade", cmd_trade_coming_soon),
         ("admin", cmd_admin),
+        (("addbal", "addbalance", "givebal"), cmd_addbal),
         ("gift", cmd_gift),
         ("stats", cmd_stats),
         ("backup", cmd_backup),
