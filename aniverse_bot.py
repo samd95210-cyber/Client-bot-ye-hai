@@ -504,8 +504,30 @@ def is_anonymous_group_actor(user: TgUser | None) -> bool:
     return user is None or user.is_bot or str(user.id) == ANON_GROUP_ID
 
 
+def get_store_items_for_category(cat_key: str) -> tuple[dict[str, Any], ...]:
+    built_in = STORE_ITEMS.get(cat_key, ())
+    custom = []
+    try:
+        if RT and RT.db:
+            custom_rows = RT.db._sync_get_custom_store_items()
+            for r in custom_rows:
+                if r["category"] == cat_key:
+                    custom.append({
+                        "id": r["id"],
+                        "name": r["name"],
+                        "emoji": r["emoji"],
+                        "tier": r["tier"],
+                        "price": r["price"],
+                        "desc": r["description"],
+                    })
+    except Exception:
+        pass
+    return built_in + tuple(custom)
+
+
 def find_store_item(cat_key: str, item_id: str) -> dict[str, Any] | None:
-    return next((it for it in STORE_ITEMS.get(cat_key, ()) if it["id"] == item_id), None)
+    all_items = get_store_items_for_category(cat_key)
+    return next((it for it in all_items if it["id"] == item_id), None)
 
 
 def find_guild_title(title_id: str | None) -> dict[str, Any]:
@@ -815,6 +837,18 @@ CREATE TABLE IF NOT EXISTS boss_hits (
     created_at      TEXT NOT NULL,
     FOREIGN KEY (boss_id) REFERENCES boss_raids(id) ON DELETE CASCADE,
     FOREIGN KEY (telegram_id) REFERENCES users(telegram_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS custom_store_items (
+    id              TEXT PRIMARY KEY,
+    category        TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    emoji           TEXT NOT NULL DEFAULT '✦',
+    tier            TEXT NOT NULL DEFAULT 'Rare',
+    price           INTEGER NOT NULL CHECK (price > 0),
+    description     TEXT NOT NULL DEFAULT '',
+    created_by      TEXT,
+    created_at      TEXT NOT NULL
 );
 """
 
@@ -1827,6 +1861,29 @@ class SQLiteDatabase:
                     self._log_txn(conn, "auction", winner_id, 0, note=f"Won Lot #{auction_id} [{auc['card_id']}]")
                     return "sold", self._load_auction_joined(conn, auction_id)
                 return "unsold", self._load_auction_joined(conn, auction_id)
+
+        return await asyncio.to_thread(_run)
+
+    def _sync_get_custom_store_items(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require_conn().execute("SELECT * FROM custom_store_items ORDER BY price ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_custom_store_items(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._sync_get_custom_store_items)
+
+    async def add_custom_store_item(self, category: str, item_id: str, name: str, emoji: str, tier: str, price: int, desc: str, created_by: str) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            ts = self._ts()
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO custom_store_items (id, category, name, emoji, tier, price, description, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (str(item_id), str(category), str(name), str(emoji), str(tier), int(price), str(desc), str(created_by), ts),
+                )
+            return {"id": item_id, "category": category, "name": name, "emoji": emoji, "tier": tier, "price": price, "desc": desc}
 
         return await asyncio.to_thread(_run)
 
@@ -3167,17 +3224,23 @@ def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
         f"└─ Aura   · {esc(get_display_aura(u.get('equipped_aura')))}\n{MID_BAR}\n"
         "<i>Select one of the 4 core store categories:</i>"
     )
-    return text, kb([
-        [btn("♛ Titles (10)", "st_cat_titles"), btn("▣ Frames (5)", "st_cat_frames")],
-        [btn("⟡ Auras (5)", "st_cat_auras"), btn("⚡ Boosters (3)", "st_cat_boosters")],
-        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")],
-        [btn("< Menu", "act_home")],
-    ])
+    kb_rows = [
+        [btn("♛ Titles", "st_cat_titles"), btn("▣ Frames", "st_cat_frames")],
+        [btn("⟡ Auras", "st_cat_auras"), btn("⚡ Boosters", "st_cat_boosters")],
+    ]
+    try:
+        if RT and RT.settings.is_owner(u["telegram_id"]):
+            kb_rows.append([btn("➕ Add Store Item", "store_add_prompt")])
+    except Exception:
+        pass
+    kb_rows.append([btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")])
+    kb_rows.append([btn("< Menu", "act_home")])
+    return text, kb(kb_rows)
 
 
 def build_store_cat_view(cat_key: str, u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     cat = STORE_CATEGORIES.get(cat_key, STORE_CATEGORIES["titles"])
-    items = STORE_ITEMS.get(cat_key, ())
+    items = get_store_items_for_category(cat_key)
     owned_titles = set(u.get("owned_titles", []))
     inv = u.get("inventory", {})
     rows: list[list[InlineKeyboardButton]] = []
@@ -5057,6 +5120,26 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
             await safe_reply(update, context, f"✅ Broadcast delivered to <code>{sent}</code> opted-in player(s).", kb([back_row("adm_home", "‹ Back to Admin")]))
             return
 
+        if kind == "add_store_item":
+            if not rt().settings.is_owner(tid):
+                return
+            parts = [p.strip() for p in raw.split("|")]
+            if len(parts) < 6:
+                await safe_reply(update, context, "⚠️ Invalid format. Use:\n<code>category | id | name | emoji | tier | price | description</code>\nExample:\n<code>titles | T11 | Golden Emperor | ♛ | Mythic | 75000000 | Supreme emperor emblem</code>", kb([back_row("st_home", "‹ Store")]))
+                return
+            cat, item_id, name, emoji, tier, price_str = parts[0].lower(), parts[1], parts[2], parts[3], parts[4], parts[5]
+            desc = parts[6] if len(parts) > 6 else ""
+            if cat not in STORE_ITEMS:
+                await safe_reply(update, context, f"⚠️ Invalid category. Choose from: <code>{', '.join(STORE_ITEMS.keys())}</code>", kb([back_row("st_home", "‹ Store")]))
+                return
+            price = is_valid_int_amount(price_str)
+            if price is None:
+                await safe_reply(update, context, "⚠️ Invalid price amount.", kb([back_row("st_home", "‹ Store")]))
+                return
+            await rt().db.add_custom_store_item(cat, item_id, name, emoji, tier, price, desc, tid)
+            await safe_reply(update, context, f"✅ Store item <b>{esc(name)}</b> ({esc(emoji)}) added successfully to category <code>{esc(cat)}</code>!", kb([back_row("st_home", "‹ Store")]))
+            return
+
     # 2) Active 4-step Auction Upload Wizard
     wiz = rt().sessions.auction_wizards.get(tid)
     if wiz and (not msg.text or not msg.text.startswith("/")):
@@ -5941,6 +6024,21 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         await send_card_info_msg(update, context, cid)
 
     # 4) STORE (4 Core Categories: Titles, Frames, Auras, Boosters w/ Confirm)
+    elif data == "store_add_prompt":
+        if not rt().settings.is_owner(tid):
+            await safe_answer(query, "Owner-only action.", show_alert=True)
+            return
+        rt().sessions.input_prompts[tid] = {"kind": "add_store_item", "created_at": time.monotonic()}
+        text = (
+            f"{header('➕', 'Add Custom Store Item')}\n{MID_BAR}\n"
+            "Send the item details in this exact format:\n"
+            "<code>category | id | name | emoji | tier | price | description</code>\n\n"
+            f"Categories: <code>{', '.join(STORE_ITEMS.keys())}</code>\n"
+            "Example:\n"
+            "<code>titles | T11 | Golden Emperor | ♛ | Mythic | 75000000 | Supreme emperor emblem</code>\n\n"
+            "<i>Type 'cancel' to abort.</i>"
+        )
+        await safe_edit(update, context, text, kb([back_row("st_home", "‹ Store")]), "Add Store Item")
     elif data in ("act_store", "st_home"):
         text, markup = build_store_home_view(u)
         await safe_edit(update, context, text, markup, "Store")
