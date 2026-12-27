@@ -2509,12 +2509,20 @@ class SessionStore:
     auction_wizards: dict[str, dict[str, Any]] = field(default_factory=dict)
     input_prompts: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_locks: set[str] = field(default_factory=set)
+    user_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     command_limiter: RateLimiter = field(init=False)
     xp_limiter: RateLimiter = field(init=False)
 
     def __post_init__(self) -> None:
         self.command_limiter = RateLimiter(self.cooldown_sec)
         self.xp_limiter = RateLimiter(CONFIG["MSG_COOLDOWN_SEC"])
+
+    def get_user_lock(self, tid: str) -> asyncio.Lock:
+        lock = self.user_locks.get(tid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.user_locks[tid] = lock
+        return lock
 
     def find_active_duel(self, tid: str) -> dict[str, Any] | None:
         return next(
@@ -2760,7 +2768,7 @@ def build_auction_markup(
     if is_owner:
         rows.append([btn("☠ Delete Lot (Owner)", f"auc_del_{auc['id']}")])
     if show_back:
-        rows.append([btn("‹ Auctions", "act_auction"), btn("< MENU >", "act_home")])
+        rows.append([btn("‹ Auctions", "act_auction"), btn("< Menu", "act_home")])
     return kb(rows)
 
 
@@ -2902,12 +2910,11 @@ async def cleanup_expired_transfers(app: Application) -> None:
 # ============================================================================
 
 async def build_home_view(user: dict[str, Any], bot_username: str | None) -> tuple[str, InlineKeyboardMarkup]:
-    """Main /start & /menu dashboard — button-driven, Guild included, Faction & Wanted ready."""
+    """Main /start & /menu dashboard — exact 9-button inline menu."""
     snap = await rt().db.get_rank_snapshot(user["telegram_id"])
     lv = get_level_info(snap["xp"])
     fac = get_faction_info(snap.get("faction"))
     f_rank = get_faction_rank(snap.get("faction"), lv["level"])
-    open_cnt = len(await rt().db.get_open_auctions(limit=20))
     guild_lbl = f"{snap['guild_emoji']} {snap['guild_name']}" if snap.get("guild_name") else "None"
     emblem = tg_emoji("brand", "⬡")
     text = (
@@ -2916,34 +2923,25 @@ async def build_home_view(user: dict[str, Any], bot_username: str | None) -> tup
         f"├─ Faction · {fac['icon']} <b>{fac['name']}</b> · <i>{f_rank}</i>\n"
         f"├─ Level   · Lv.{lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
         f"├─ Bounty  · <code>{format_bounty(snap['balance'])}</code>  ·  Rank #{snap['global_pos']}\n"
-        f"├─ Crew    · {esc(guild_lbl)}\n"
+        f"├─ Guild   · {esc(guild_lbl)}\n"
         f"├─ Cards   · <code>{snap['card_unique']}</code> unique ({snap['card_total']} total)\n"
         f"└─ Record  · {snap['wins']}W / {snap['losses']}L  ·  Streak <code>{snap['checkin_streak']}d</code>\n"
         f"{MID_BAR}\n"
-        "<i>Use the inline buttons below — no manual arguments required.</i>"
+        "<i>Use the buttons below to navigate.</i>"
     )
+    # Exact 9 buttons required by PRD §2
     rows: list[list[InlineKeyboardButton]] = [
-        [btn("◆ Profile", "act_rank"), btn("☠ Wanted Poster", "act_wanted")],
-        [btn("⛨ Guild / Crew", "act_guild"), btn("◈ Prism Store", "act_store")],
-        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip Gear", "act_equip")],
-        [btn("⚔ Games & Boss", "act_games"), btn(f"ᛟ Auctions ({open_cnt})", "act_auction")],
-        [btn("✦ Check-in", "act_checkin"), btn("⇄ Switch Faction", "act_switch")],
-        [btn("◇ Stats / Wallet", "act_bal"), btn("♛ Rankings", "act_lb")],
-        [btn("▤ Guide", "act_guide"), btn(f"⌁ Alerts: {'ON' if snap['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
+        [btn("◆ Profile", "act_rank"), btn("⛨ Guild", "act_guild"), btn("ᛟ Auction", "act_auction")],
+        [btn("⚔ Games", "act_games"), btn("✦ Check In", "act_checkin"), btn("◇ Wallet", "act_bal")],
+        [btn("♛ Ranking", "act_lb"), btn("▤ Guide", "act_guide"), btn("◈ Store", "act_store")],
     ]
-    if await has_perm(user["telegram_id"], "auction") or rt().settings.is_owner(user["telegram_id"]):
-        rows.append([btn("⚙ Admin Panel", "adm_home")])
-    if bot_username:
-        rows.append([InlineKeyboardButton("+ Add to Group", url=f"https://t.me/{bot_username}?startgroup=true")])
     return text, kb(rows)
 
 
 async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
-    """Profile card displaying exact requested order + Faction/Wanted integration."""
+    """Profile card displaying exact top-section field order and unchanged lower section."""
     u = await rt().db.get_rank_snapshot(tid)
     lv = get_level_info(u["xp"])
-    fac = get_faction_info(u.get("faction"))
-    f_rank = get_faction_rank(u.get("faction"), lv["level"])
     uname = f"@{esc(u['username'])}" if u.get("username") else "Not set"
     t_rank = f"Rank #{u['today_rank']}" if u["today_rank"] else "Unranked"
     w_rank = f"Rank #{u['weekly_rank']}" if u["weekly_rank"] else "Unranked"
@@ -2953,8 +2951,6 @@ async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"{wrap_frame(u['name'], u.get('equipped_frame'))}\n{TOP_BAR}\n"
         f"├─ Username   · {uname}\n"
         f"├─ Title      · {esc(get_display_title(u.get('equipped_title')))}\n"
-        f"├─ Faction    · {fac['icon']} <b>{fac['name']}</b> · <i>{f_rank}</i>\n"
-        f"├─ Aura       · {esc(get_display_aura(u.get('equipped_aura')))}\n"
         f"├─ World Rank · #{u['global_pos']} / {u['total_users']}\n"
         f"└─ Guild      · {guild_val}\n{MID_BAR}\n"
         f"├─ Balance    · <code>{format_bounty(u['balance'])}</code>\n"
@@ -2970,9 +2966,9 @@ async def build_rank_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
     )
     markup = kb([
         [btn(f"◈ My Cards ({u['card_total']})", f"rcards_{tid}_ALL_0"), btn("☠ Wanted Poster", "act_wanted")],
-        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip Gear", "act_equip")],
-        [btn("◈ Prism Store", "act_store"), btn("↻ Refresh", f"ref_rank_{tid}")],
-        back_row("act_home", "< MENU >"),
+        [btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")],
+        [btn("⇄ Faction", "act_switch"), btn("↻ Refresh", f"ref_rank_{tid}")],
+        back_row("act_home", "< Menu"),
     ])
     return text, markup
 
@@ -2992,7 +2988,7 @@ async def build_wanted_poster_view(tid: str) -> tuple[str, InlineKeyboardMarkup]
         f"  {wrap_frame(u['name'], u.get('equipped_frame'))}\n"
         f"  {fac['icon']} <b>{fac['name'].upper()}</b> · {esc(f_rank)}\n"
         f"  Title · {esc(get_display_title(u.get('equipped_title')))}\n"
-        f"  Crew  · {esc(guild_val)}\n"
+        f"  Guild · {esc(guild_val)}\n"
         "╠══════════════════════╣\n"
         f"  <b>BOUNTY</b>  <code>{format_bounty(u['balance'])}</code>\n"
         f"  Lv.{lv['level']} · #{u['global_pos']} Global · {u['wins']}W/{u['losses']}L\n"
@@ -3001,7 +2997,7 @@ async def build_wanted_poster_view(tid: str) -> tuple[str, InlineKeyboardMarkup]
     )
     return text, kb([
         [btn("◆ Profile", "act_rank"), btn(f"◈ My Cards ({u['card_total']})", "act_cards_ALL_0")],
-        [btn("⇄ Switch Faction", "act_switch"), btn("< MENU >", "act_home")],
+        [btn("⇄ Switch Faction", "act_switch"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3024,7 +3020,7 @@ def build_faction_switch_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMar
         f"└─ Cooldown · {cd_txt} (24h)\n{MID_BAR}\n" + "\n\n".join(blocks)
     )
     rows = [[btn(f"{FACTIONS[k]['icon']} Choose {FACTIONS[k]['name']}", f"sw_sel_{k}")] for k in FACTION_ORDER if k != cur["key"]]
-    rows.append(back_row("act_home", "< BACK >"))
+    rows.append(back_row("act_home", "< Back"))
     return text, kb(rows)
 
 
@@ -3043,7 +3039,7 @@ def build_faction_confirm_view(u: dict[str, Any], target_key: str) -> tuple[str,
     )
     return text, kb([
         [btn(f"✦ Confirm {nxt['name']}", f"sw_cfm_{target_key}")],
-        [btn("✕ Cancel", "act_switch"), btn("< MENU >", "act_home")],
+        [btn("✕ Cancel", "act_switch"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3051,11 +3047,11 @@ async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
     u = await rt().db.get_rank_snapshot(tid)
     vault = await rt().db.get_vault()
     text = (
-        f"{header('💰', 'Wallet & Quotas')}\n{TOP_BAR}\n"
-        f"├─ Balance · <code>${fmt(u['balance'])}</code>\n"
-        f"├─ Streak  · 🔥 <code>{u['checkin_streak']}</code>d ({'Claimed' if u['daily_checked_in'] else 'Ready'})\n"
+        f"{header('◇', 'Wallet')}\n{TOP_BAR}\n"
+        f"├─ Balance · <code>{format_bounty(u['balance'])}</code>\n"
+        f"├─ Streak  · ✦ <code>{u['checkin_streak']}</code>d ({'Claimed' if u['daily_checked_in'] else 'Ready'})\n"
         f"├─ Alerts  · {'ON' if u['notify_opt_in'] else 'OFF'}\n"
-        f"└─ Vault   · <code>${fmt(vault)}</code>\n{MID_BAR}\n"
+        f"└─ Vault   · <code>{format_bounty(vault)}</code>\n{MID_BAR}\n"
         f"▸ <b>Daily Attempts Left</b> <i>(resets in {get_time_until_midnight_ist()})</i>\n"
         f"├─ Dice    · <code>{max(0, CONFIG['DICE_DAILY_LIMIT'] - u['daily_dice_used'])}/{CONFIG['DICE_DAILY_LIMIT']}</code>\n"
         f"├─ Jackpot · <code>{max(0, CONFIG['JACKPOT_DAILY_LIMIT'] - u['daily_jackpot_used'])}/{CONFIG['JACKPOT_DAILY_LIMIT']}</code>\n"
@@ -3063,9 +3059,9 @@ async def build_wallet_view(tid: str) -> tuple[str, InlineKeyboardMarkup]:
         f"└─ Attack  · <code>{max(0, CONFIG['ATTACK_DAILY_LIMIT'] - u['daily_attack_used'])}/{CONFIG['ATTACK_DAILY_LIMIT']}</code>"
     )
     return text, kb([
-        [btn("🟢 Check-in", "act_checkin"), btn("📜 History", "act_history")],
-        [btn("🛡️ Guild", "act_guild"), btn("↻ Refresh", "act_bal")],
-        back_row("act_home"),
+        [btn("✦ Check In", "act_checkin"), btn("▤ History", "act_history")],
+        [btn("⛨ Guild", "act_guild"), btn(f"⌁ Alerts: {'ON' if u['notify_opt_in'] else 'OFF'}", "act_toggle_notify")],
+        [btn("↻ Refresh", "act_bal"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3101,7 +3097,7 @@ async def build_cards_view(target_id: str, owner_name: str, rarity: str = "ALL",
          btn(f"{'• ' if rarity == 'Rare' else ''}🔵 Rare", f"{cb_prefix}_Rare_0"),
          btn(f"{'• ' if rarity == 'Epic' else ''}🟣 Epic", f"{cb_prefix}_Epic_0")],
         [btn(f"{'• ' if rarity == 'Legendary' else ''}🟠 Legend", f"{cb_prefix}_Legendary_0"),
-         btn(f"{'• ' if rarity == 'Mythic' else ''}🔴 Mythic", f"{cb_prefix}_Mythic_0"),
+         btn(f"{'• ' if rarity == 'Mythic' else ''}♛ Mythic", f"{cb_prefix}_Mythic_0"),
          btn(f"{'• ' if rarity == 'Common' else ''}⚪ Common", f"{cb_prefix}_Common_0")],
     ]
     if data["rows"]:
@@ -3150,21 +3146,21 @@ async def build_auction_hub_view(user_id: str) -> tuple[str, InlineKeyboardMarku
             for l in lots
         )
     rows: list[list[InlineKeyboardButton]] = [
-        [btn(f"🟠 #{l['id']} [{l['card_id']}] {trim_name(l['card_name'], 13)} · ${fmt(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")]
+        [btn(f"◆ #{l['id']} [{l['card_id']}] {trim_name(l['card_name'], 13)} · {format_bounty(l['current_bid'] or l['starting_bid'])}", f"auc_view_{l['id']}")]
         for l in lots[:6]
     ]
     if can_manage:
-        rows.append([btn("🟢 Upload New Auction (4-Step)", "wiz_start")])
-    rows.append([btn("🟣 My Cards", "act_cards_ALL_0"), btn("↻ Refresh", "act_auction")])
-    rows.append(back_row("act_home"))
-    return f"{header('🔨', 'Live Auction Hall')}\n{TOP_BAR}\n{body}", kb(rows)
+        rows.append([btn("✦ Upload New Auction (4-Step)", "wiz_start")])
+    rows.append([btn("◈ My Cards", "act_cards_ALL_0"), btn("↻ Refresh", "act_auction")])
+    rows.append(back_row("act_home", "< Menu"))
+    return f"{header('ᛟ', 'Live Auction Hall')}\n{TOP_BAR}\n{body}", kb(rows)
 
 
 def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    """PRISM STORE — 4 focused PRD categories: Titles, Frames, Auras, Boosters."""
+    """STORE — 4 focused PRD categories: Titles, Frames, Auras, Boosters."""
     lv = get_level_info(u.get("xp", 0))
     text = (
-        f"{header('◈', 'Prism Store')}\n{TOP_BAR}\n"
+        f"{header('◈', 'Store')}\n{TOP_BAR}\n"
         f"├─ Bounty · <code>{format_bounty(u['balance'])}</code>\n"
         f"├─ Level  · Lv.{lv['level']} <i>({fmt(lv['currentXp'])}/{fmt(lv['neededXp'])} XP)</i>\n"
         f"├─ Title  · {esc(get_display_title(u.get('equipped_title')))}\n"
@@ -3175,7 +3171,7 @@ def build_store_home_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
         [btn("♛ Titles (10)", "st_cat_titles"), btn("▣ Frames (5)", "st_cat_frames")],
         [btn("⟡ Auras (5)", "st_cat_auras"), btn("⚡ Boosters (3)", "st_cat_boosters")],
         [btn("▣ Inventory", "act_inv"), btn("⟡ Equip", "act_equip")],
-        [btn("< MENU >", "act_home")],
+        [btn("< Menu", "act_home")],
     ])
 
 
@@ -3198,7 +3194,7 @@ def build_store_cat_view(cat_key: str, u: dict[str, Any]) -> tuple[str, InlineKe
         else:
             tag = "OWNED" if inv.get(iid, 0) > 0 else format_bounty(it["price"])
         rows.append([btn(f"{it['emoji']} {it['name']} — {tag}", f"st_itm_{cat_key}_{iid}")])
-    rows.append([btn("< BACK >", "st_home"), btn("↻ Refresh", f"st_cat_{cat_key}")])
+    rows.append([btn("< Back", "st_home"), btn("↻ Refresh", f"st_cat_{cat_key}")])
     return f"{header(cat['icon'], cat['title'])}\n{TOP_BAR}\nBounty · <code>{format_bounty(u['balance'])}</code>\n<i>{esc(cat['subtitle'])}</i>", kb(rows)
 
 
@@ -3234,8 +3230,8 @@ def build_store_item_view(cat_key: str, item_id: str, u: dict[str, Any]) -> tupl
     elif is_equippable and owned and not equipped:
         rows.append([btn("⟡ Equip Now", f"st_eq_{cat_key}_{item_id}")])
     elif not owned:
-        rows.append([btn(f"✦ Purchase · {format_bounty(item['price'])}", f"st_buy_{cat_key}_{item_id}")])
-    rows.append([btn(f"‹ {cat['title']}", f"st_cat_{cat_key}"), btn("< MENU >", "act_home")])
+        rows.append([btn(f"✦ Purchase · {format_bounty(item['price'])}", f"st_cfm_{cat_key}_{item_id}")])
+    rows.append([btn(f"‹ {cat['title']}", f"st_cat_{cat_key}"), btn("< Menu", "act_home")])
     return text, kb(rows)
 
 
@@ -3284,13 +3280,13 @@ def build_inventory_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
         text = (
             f"{header('▣', 'Inventory')}\n{TOP_BAR}\n"
             "<i>Your inventory is empty right now.</i>\n\n"
-            "Visit the <b>Prism Store</b> to unlock Titles, Frames, Auras, and XP Boosters!"
+            "Visit the <b>Store</b> to unlock Titles, Frames, Auras, and XP Boosters!"
         )
-        return text, kb([[btn("◈ Open Prism Store", "act_store")], back_row("act_home", "< MENU >")])
+        return text, kb([[btn("◈ Open Store", "act_store")], back_row("act_home", "< Menu")])
 
     text = f"{header('▣', 'Inventory')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\n<i>Bounty · {format_bounty(u['balance'])}</i>"
-    rows.append([btn("⟡ Equip / Unequip Gear", "act_equip"), btn("◈ Prism Store", "act_store")])
-    rows.append([btn("◈ My Cards", "act_cards_ALL_0"), btn("< MENU >", "act_home")])
+    rows.append([btn("⟡ Equip / Unequip", "act_equip"), btn("◈ Store", "act_store")])
+    rows.append([btn("◈ My Cards", "act_cards_ALL_0"), btn("< Menu", "act_home")])
     return text, kb(rows)
 
 
@@ -3313,16 +3309,16 @@ def build_equip_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
 
     if not rows:
         return (
-            f"{header('⟡', 'Equip Gear')}\n{TOP_BAR}\n<i>You do not own any equippable Titles, Frames, or Auras yet.</i>",
-            kb([[btn("◈ Open Prism Store", "act_store")], back_row("act_home", "< MENU >")]),
+            f"{header('⟡', 'Equip')}\n{TOP_BAR}\n<i>You do not own any equippable Titles, Frames, or Auras yet.</i>",
+            kb([[btn("◈ Open Store", "act_store")], back_row("act_home", "< Menu")]),
         )
     text = (
-        f"{header('⟡', 'Equip Gear')}\n{TOP_BAR}\n"
+        f"{header('⟡', 'Equip')}\n{TOP_BAR}\n"
         f"├─ Title · {esc(get_display_title(u.get('equipped_title')))}\n"
         f"├─ Frame · {esc(u.get('equipped_frame') or 'Default')}\n"
         f"└─ Aura  · {esc(get_display_aura(u.get('equipped_aura')))}"
     )
-    rows.append([btn("▣ Inventory", "act_inv"), btn("< MENU >", "act_home")])
+    rows.append([btn("▣ Inventory", "act_inv"), btn("< Menu", "act_home")])
     return text, kb(rows)
 
 
@@ -3338,11 +3334,11 @@ async def build_games_hub_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMa
     )
     return text, kb([
         [btn("◆ Mine / Bid", "gm_mine"), btn("⟡ Quiz", "gm_quiz")],
-        [btn("☠ Bounty Hunt", "gm_hunt"), btn("⌁ Lost Expedition", "gm_lost")],
+        [btn("☠ Hunt", "gm_hunt"), btn("⌁ Lost Island", "gm_lost")],
         [btn("◈ Dice", "gm_dice"), btn("✦ Slots", "gm_slots")],
         [btn("◇ Roulette", "gm_roulette"), btn("ᛟ Poneglyph", "gm_poneglyph")],
         [btn("▣ WordGrid", "gm_wordgrid"), btn("⚔ Strike Boss", "boss_view")],
-        [btn("♛ Boss Ranks", "lb_p_5"), btn("< MENU >", "act_home")],
+        [btn("♛ Boss Ranks", "lb_p_5"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3359,7 +3355,7 @@ def build_mine_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
         [btn("◇ SAFE 1k", "mp_easy_1000"), btn("◇ SAFE 5k", "mp_easy_5000"), btn("◇ SAFE 10k", "mp_easy_10000")],
         [btn("◆ RISK 5k", "mp_medium_5000"), btn("◆ RISK 10k", "mp_medium_10000"), btn("◆ RISK 25k", "mp_medium_25000")],
         [btn("◈ BLAZE 5k", "mp_hard_5000"), btn("◈ BLAZE 25k", "mp_hard_25000"), btn("◈ BLAZE 50k", "mp_hard_50000")],
-        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3376,7 +3372,7 @@ def build_quiz_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
         [btn("◇ EASY 1k", "qp_easy_1000"), btn("◇ EASY 5k", "qp_easy_5000"), btn("◇ EASY 10k", "qp_easy_10000")],
         [btn("◆ MED 5k", "qp_medium_5000"), btn("◆ MED 10k", "qp_medium_10000"), btn("◆ MED 25k", "qp_medium_25000")],
         [btn("◈ HARD 5k", "qp_hard_5000"), btn("◈ HARD 10k", "qp_hard_10000"), btn("◈ HARD 25k", "qp_hard_25000")],
-        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3390,7 +3386,7 @@ def build_dice_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
     return text, kb([
         [btn("1k", "dp_1000"), btn("5k", "dp_5000"), btn("10k", "dp_10000")],
         [btn("25k", "dp_25000"), btn("50k", "dp_50000"), btn("100k", "dp_100000")],
-        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3404,7 +3400,7 @@ def build_slots_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMarku
     return text, kb([
         [btn("Spin 1k", "sl_1000"), btn("Spin 5k", "sl_5000"), btn("Spin 10k", "sl_10000")],
         [btn("Spin 25k", "sl_25000"), btn("Spin 50k", "sl_50000")],
-        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3418,7 +3414,7 @@ def build_roulette_picker_view(u: dict[str, Any]) -> tuple[str, InlineKeyboardMa
     return text, kb([
         [btn("◈ Crimson 5k", "rl_red_5000"), btn("◆ Obsidian 5k", "rl_black_5000"), btn("♛ Gold 5k", "rl_gold_5000")],
         [btn("◈ Crimson 25k", "rl_red_25000"), btn("◆ Obsidian 25k", "rl_black_25000"), btn("♛ Gold 10k", "rl_gold_10000")],
-        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3438,7 +3434,7 @@ def build_boss_view(boss: dict[str, Any], u: dict[str, Any]) -> tuple[str, Inlin
     return text, kb([
         [btn("⚔ Strike Boss!", "boss_hit")],
         [btn("♛ Boss Rankings", "lb_p_5"), btn("↻ Refresh", "boss_view")],
-        [btn("< BACK >", "act_games"), btn("< MENU >", "act_home")],
+        [btn("< Back", "act_games"), btn("< Menu", "act_home")],
     ])
 
 
@@ -3449,7 +3445,7 @@ def build_ttt_board_view(game: dict[str, Any]) -> tuple[str, InlineKeyboardMarku
         "<b>Draw!</b>" if game.get("draw") else f"Turn · <b>{esc(trim_name(turn_name, 14))}</b> ({sym[game['turn']]})"
     )
     text = (
-        f"{header('▣', 'Tic-Tac-Toe Duel')}\n{TOP_BAR}\n"
+        f"{header('▣', 'Tic-Tac-Toe Attack')}\n{TOP_BAR}\n"
         f"✕ {esc(trim_name(game['p1Name'], 12))}  vs  ◯ {esc(trim_name(game['p2Name'], 12))}\n"
         f"{status}"
     )
@@ -3475,7 +3471,7 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
             btn(f"{'• ' if page == 5 else ''}Boss", "lb_p_5"),
         ],
         [btn("‹ Prev", f"lb_p_{prev_p}"), btn(f"Page {page}/5", f"lb_p_{page}"), btn("Next ›", f"lb_p_{next_p}")],
-        back_row("act_home", "< MENU >"),
+        back_row("act_home", "< Menu"),
     ])
     ts = get_timestamp_ist()
     if page == 1:
@@ -3486,7 +3482,7 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
             f"{rank_badge(i)} {r['emoji']} <b>{esc(trim_name(r['name'], 14))}</b> <i>({find_guild_title(r['guild_title_id'])['name']})</i>\n   {r['member_count']}/{CONFIG['GUILD_MAX_MEMBERS']} members · <code>{format_bounty(r['combined_balance'])}</code>"
             for i, r in enumerate(data["rows"])
         ] or ["<i>No guilds founded yet.</i>"]
-        text = f"{header('⛨', 'Top Crews / Guilds · 2/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
+        text = f"{header('⛨', 'Top Guilds · 2/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
     elif page == 3:
         lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 14))}</b> · <b>Lv.{get_level_info(r['xp'])['level']}</b> <i>({fmt(r['xp'])} XP)</i>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
         text = f"{header('⚡', 'Level Leaders · 3/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{fmt(data['my_val'])} XP</code>)\n<i>{ts}</i>"
@@ -3578,9 +3574,9 @@ def build_guild_panel_view(g: dict[str, Any], actor_id: str) -> tuple[str, Inlin
     )
     rows = [[btn("🏅 Guild Titles", f"gld_titles_{gid}")]]
     if actor_role == "leader":
-        rows.append([btn("⚙️ Manage Roles", f"gld_roles_{gid}_0"), btn("🔴 Disband", f"gld_disband_{gid}")])
+        rows.append([btn("⚙ Manage Roles", f"gld_roles_{gid}_0"), btn("✕ Disband", f"gld_disband_{gid}")])
     else:
-        rows.append([btn("🔴 Leave Guild", f"gld_leave_{gid}")])
+        rows.append([btn("✕ Leave Guild", f"gld_leave_{gid}")])
     rows.append([btn("↻ Refresh", f"gld_panel_{gid}"), btn("‹ Menu", "act_home")])
     return text, kb(rows)
 
@@ -3602,7 +3598,7 @@ def build_guild_titles_view(g: dict[str, Any], actor_id: str) -> tuple[str, Inli
                 elif t["id"] in owned:
                     pair.append(btn(f"Equip {t['emoji']} {t['name']}", f"gld_settitle_{g['id']}_{t['id']}"))
                 else:
-                    pair.append(btn(f"🟢 Buy {t['emoji']} ${fmt(t['price'])}", f"gld_buytitle_{g['id']}_{t['id']}"))
+                    pair.append(btn(f"✦ Buy {t['emoji']} {format_bounty(t['price'])}", f"gld_buytitle_{g['id']}_{t['id']}"))
             rows.append(pair)
     rows.append(back_row(f"gld_panel_{g['id']}", "‹ Back to Guild"))
     return f"{header('🏅', 'Guild Titles')}\n{TOP_BAR}\n" + "\n".join(lines), kb(rows)
@@ -3643,7 +3639,7 @@ def build_mine_board(game: dict[str, Any], reveal: bool = False) -> tuple[str, I
         for r in range(3)
     ]
     if not reveal:
-        rows.append([btn(f"🟢 Cash Out · ${fmt(payout)}", f"bid_out_{game['id']}")])
+        rows.append([btn(f"✦ Cash Out · {format_bounty(payout)}", f"bid_out_{game['id']}")])
     return text, kb(rows)
 
 
@@ -3679,14 +3675,14 @@ async def build_admin_home_view(user_id: str) -> tuple[str, InlineKeyboardMarkup
     )
     rows: list[list[InlineKeyboardButton]] = []
     if is_owner or await has_perm(user_id, "auction"):
-        rows.append([btn("🟢 Upload Auction Card", "wiz_start"), btn("🟠 Manage Lots", "adm_lots")])
+        rows.append([btn("✦ Upload Auction Card", "wiz_start"), btn("◆ Manage Lots", "adm_lots")])
     if is_owner:
-        rows.append([btn("👮 Manage Admins & Perms", "adm_admins")])
-        rows.append([btn("📢 Set Auction Chat ID", "adm_setchat"), btn(f"🔔 Alerts: {'ON' if notify_on else 'OFF'}", "adm_tognotify")])
+        rows.append([btn("⛨ Manage Admins & Perms", "adm_admins")])
+        rows.append([btn("⌁ Set Auction Chat ID", "adm_setchat"), btn(f"⌁ Alerts: {'ON' if notify_on else 'OFF'}", "adm_tognotify")])
     if is_owner or await has_perm(user_id, "notify"):
-        rows.append([btn("📨 Broadcast Alert", "adm_broadcast")])
+        rows.append([btn("▸ Broadcast Alert", "adm_broadcast")])
     if is_owner or await has_perm(user_id, "stats"):
-        rows.append([btn("📊 SQLite Stats", "adm_stats")])
+        rows.append([btn("▤ SQLite Stats", "adm_stats")])
     rows.append(back_row("act_home", "‹ Back to Menu"))
     return text, kb(rows)
 
@@ -3698,30 +3694,30 @@ async def build_admin_list_view() -> tuple[str, InlineKeyboardMarkup]:
     else:
         body = "\n".join(
             f"▸ <b>{esc(trim_name(a['name'], 14))}</b> <code>{a['telegram_id']}</code>\n"
-            f"   " + " · ".join(f"{'🟢' if a[f'perm_{p}'] else '⚪'}{p}" for p in ADMIN_PERMS)
+            f"   " + " · ".join(f"{'◆' if a[f'perm_{p}'] else '◇'}{p}" for p in ADMIN_PERMS)
             for a in admins
         )
     rows = [[btn(f"Configure {trim_name(a['name'], 14)}", f"adm_edit_{a['telegram_id']}")] for a in admins[:10]]
-    rows.append([btn("🟢 Add Admin (ID / @user)", "adm_addprompt")])
+    rows.append([btn("✦ Add Admin (ID / @user)", "adm_addprompt")])
     rows.append(back_row("adm_home", "‹ Back to Admin"))
-    return f"{header('👮', 'Bot Admins & Permissions')}\n{TOP_BAR}\n{body}", kb(rows)
+    return f"{header('⛨', 'Bot Admins & Permissions')}\n{TOP_BAR}\n{body}", kb(rows)
 
 
 def build_admin_detail_view(admin: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     tid = admin["telegram_id"]
     uname = f"@{esc(admin['username'])}" if admin.get("username") else "No username"
     text = (
-        f"{header('👮', admin['name'])}\n{TOP_BAR}\n"
+        f"{header('⛨', admin['name'])}\n{TOP_BAR}\n"
         f"├─ ID   · <code>{tid}</code>\n"
         f"└─ User · {uname}\n{MID_BAR}\n"
         "<i>Tap a permission below to toggle access live:</i>"
     )
     rows = [
-        [btn(f"{'🟢' if admin['perm_auction'] else '⚪'} auction", f"adm_perm_{tid}_auction"),
-         btn(f"{'🟢' if admin['perm_gift'] else '⚪'} gift", f"adm_perm_{tid}_gift")],
-        [btn(f"{'🟢' if admin['perm_notify'] else '⚪'} notify", f"adm_perm_{tid}_notify"),
-         btn(f"{'🟢' if admin['perm_stats'] else '⚪'} stats", f"adm_perm_{tid}_stats")],
-        [btn("🔴 Remove Admin", f"adm_del_{tid}")],
+        [btn(f"{'◆' if admin['perm_auction'] else '◇'} auction", f"adm_perm_{tid}_auction"),
+         btn(f"{'◆' if admin['perm_gift'] else '◇'} gift", f"adm_perm_{tid}_gift")],
+        [btn(f"{'◆' if admin['perm_notify'] else '◇'} notify", f"adm_perm_{tid}_notify"),
+         btn(f"{'◆' if admin['perm_stats'] else '◇'} stats", f"adm_perm_{tid}_stats")],
+        [btn("✕ Remove Admin", f"adm_del_{tid}")],
         back_row("adm_admins", "‹ Back to Admins"),
     ]
     return text, kb(rows)
@@ -3784,7 +3780,7 @@ def build_wizard_step_view(wiz: dict[str, Any]) -> tuple[str, InlineKeyboardMark
         "<i>Publishing stores the card in SQLite, auto-posts it to AUCTION_CHAT_ID, and notifies opted-in players.</i>"
     )
     return text, kb([
-        [btn("🟢 Publish Auction", "wiz_publish")],
+        [btn("✦ Publish Auction", "wiz_publish")],
         [btn("‹ Back to Edit", "wiz_back_4"), btn("✕ Cancel", "wiz_cancel")],
     ])
 
@@ -4030,7 +4026,12 @@ async def cmd_bidcard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             update,
             context,
             format_auction_caption(auc),
-            build_auction_markup(auc, show_back=True, is_manager=await has_perm(u["telegram_id"], "auction")),
+            build_auction_markup(
+                auc,
+                show_back=True,
+                is_manager=await has_perm(u["telegram_id"], "auction"),
+                is_owner=rt().settings.is_owner(u["telegram_id"]),
+            ),
         )
     else:
         await safe_reply(update, context, f"⚠️ {esc(msg_txt)}")
@@ -4184,7 +4185,7 @@ async def run_jackpot_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, *
         )
         rows = []
         if left > 0:
-            rows.append([btn(f"🟢 Spin Again ({left} left)", f"jp_again_{tid}")])
+            rows.append([btn(f"✦ Spin Again ({left} left)", f"jp_again_{tid}")])
         rows.append(back_row("act_home"))
         if edit:
             await safe_edit(update, context, text, kb(rows), label)
@@ -4366,7 +4367,7 @@ async def _do_hunt(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: 
     status, res = await rt().db.run_hunt(u["telegram_id"])
     if status == "cooldown":
         txt = f"⏳ Bounty Hunt recharging. Ready in <code>{format_cooldown(res['remaining'])}</code>."
-        markup = kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]])
+        markup = kb([[btn("< Back", "act_games"), btn("< Menu", "act_home")]])
     else:
         fac = get_faction_info(res.get("faction"))
         card_line = f"\n├─ Loot Card · <b>[{esc(res['card']['card_id'])}] {esc(res['card']['name'])}</b> ({res['card']['rarity']})" if res.get("card") else ""
@@ -4378,7 +4379,7 @@ async def _do_hunt(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: 
             f"└─ Bounty · <code>{format_bounty(res['balance'])}</code>\n"
             f"<i>Next hunt available in 5m.</i>"
         )
-        markup = kb([[btn("⚔ Strike Boss", "boss_view"), btn("< BACK >", "act_games")], back_row("act_home", "< MENU >")])
+        markup = kb([[btn("⚔ Strike Boss", "boss_view"), btn("< Back", "act_games")], back_row("act_home", "< Menu")])
     if edit:
         await safe_edit(update, context, txt, markup, "Hunt complete!" if status == "ok" else "On cooldown")
     else:
@@ -4396,19 +4397,19 @@ async def _do_lost(update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit: 
     status, res = await rt().db.run_lost_expedition(u["telegram_id"])
     if status == "cooldown":
         txt = f"⏳ Expedition ship is resting. Ready in <code>{format_cooldown(res['remaining'])}</code>."
-        markup = kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]])
+        markup = kb([[btn("< Back", "act_games"), btn("< Menu", "act_home")]])
     else:
         d = int(res["delta"])
         sign = f"+{format_bounty(d)}" if d >= 0 else f"-{format_bounty(abs(d))}"
         card_line = f"\n├─ Relic Card · <b>[{esc(res['card']['card_id'])}] {esc(res['card']['name'])}</b>" if res.get("card") else ""
         txt = (
-            f"{header('⌁', 'Lost Expedition')}\n{TOP_BAR}\n"
+            f"{header('⌁', 'Lost Island')}\n{TOP_BAR}\n"
             f"<i>{esc(res['event'])}.</i>\n"
             f"├─ Outcome · <b>{sign}</b>\n"
             f"├─ XP      · <code>+{res['xp']} XP</code>{card_line}\n"
             f"└─ Bounty  · <code>{format_bounty(res['balance'])}</code>"
         )
-        markup = kb([[btn("☠ Bounty Hunt", "gm_hunt"), btn("< BACK >", "act_games")], back_row("act_home", "< MENU >")])
+        markup = kb([[btn("☠ Bounty Hunt", "gm_hunt"), btn("< Back", "act_games")], back_row("act_home", "< Menu")])
     if edit:
         await safe_edit(update, context, txt, markup, "Expedition logged" if status == "ok" else "On cooldown")
     else:
@@ -4465,7 +4466,7 @@ async def _run_slots_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, ti
     rows = []
     if left > 0:
         rows.append([btn(f"✦ Spin {fmt(bet)} Again ({left})", f"sl_{bet}")])
-    rows.append([btn("< BACK >", "gm_slots"), btn("< MENU >", "act_home")])
+    rows.append([btn("< Back", "gm_slots"), btn("< Menu", "act_home")])
     if edit:
         await safe_edit(update, context, text, kb(rows), label)
     else:
@@ -4499,14 +4500,14 @@ async def _run_roulette_spin(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"├─ Payout · <b>{format_bounty(payout)}</b>\n"
         f"└─ Bounty · <code>{format_bounty(updated['balance'])}</code>"
     )
-    await safe_edit(update, context, text, kb([[btn("↻ Spin Again", "gm_roulette"), btn("< MENU >", "act_home")]]), color_label)
+    await safe_edit(update, context, text, kb([[btn("↻ Spin Again", "gm_roulette"), btn("< Menu", "act_home")]]), color_label)
 
 
 async def _start_poneglyph(update: Update, context: ContextTypes.DEFAULT_TYPE, tid: str, *, edit: bool = False) -> None:
     rem = await rt().db.check_poneglyph_ready(tid)
     if rem > 0:
         txt = f"⏳ Poneglyph cipher seals recharge in <code>{format_cooldown(rem)}</code>."
-        markup = kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]])
+        markup = kb([[btn("< Back", "act_games"), btn("< Menu", "act_home")]])
         if edit:
             await safe_edit(update, context, txt, markup, "On cooldown")
         else:
@@ -4550,7 +4551,7 @@ async def _start_wordgrid(update: Update, context: ContextTypes.DEFAULT_TYPE, ti
         f"Hint    · <i>{esc(hint)}</i>\n{MID_BAR}\n"
         "<i>Reply with the unscrambled word in chat for +฿4,000 & +30 XP!</i>"
     )
-    markup = kb([[btn("✕ Cancel", "wg_cancel"), btn("< BACK >", "act_games")]])
+    markup = kb([[btn("✕ Cancel", "wg_cancel"), btn("< Back", "act_games")]])
     if edit:
         await safe_edit(update, context, text, markup, "WordGrid started")
     else:
@@ -4664,7 +4665,7 @@ async def cmd_attack(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         update,
         context,
         text,
-        kb([[btn("🟢 Accept Attack", f"atk_acc_{duel_id}"), btn("🔴 Decline (-5%)", f"atk_dec_{duel_id}")]]),
+        kb([[btn("✦ Accept Attack", f"atk_acc_{duel_id}"), btn("✕ Decline (-5%)", f"atk_dec_{duel_id}")]]),
     )
     if sent:
         duel["msgId"] = sent.message_id
@@ -4738,7 +4739,7 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         update,
         context,
         text,
-        kb([[btn("🟢 Confirm Send", f"txn_ok_{txn_id}"), btn("✕ Cancel", f"txn_no_{txn_id}")]]),
+        kb([[btn("✦ Confirm Send", f"txn_ok_{txn_id}"), btn("✕ Cancel", f"txn_no_{txn_id}")]]),
     )
     if sent:
         txn["msgId"] = sent.message_id
@@ -4803,7 +4804,7 @@ async def cmd_guild(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             context,
             f"{header('🛡️', 'Guild Invitation')}\n{MID_BAR}\n"
             f"<b>{esc(trim_name(target['name'], 16))}</b>, you've been invited to join <b>{esc(g['name'])}</b>!",
-            kb([[btn("🟢 Accept Invite", f"gld_join_{inv_id}"), btn("✕ Decline", f"gld_decline_{inv_id}")]]),
+            kb([[btn("✦ Accept Invite", f"gld_join_{inv_id}"), btn("✕ Decline", f"gld_decline_{inv_id}")]]),
         )
         return
 
@@ -4984,7 +4985,7 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
                 update,
                 context,
                 f"{header('✦', 'WordGrid Solved!')}\n{MID_BAR}\nWord · <b>{wg['word']}</b>\nReward · <b>+฿4,000</b> + <code>+30 XP</code>\nBounty · <code>{format_bounty(updated['balance'])}</code>",
-                kb([[btn("▣ Play Again", "gm_wordgrid"), btn("< MENU >", "act_home")]]),
+                kb([[btn("▣ Play Again", "gm_wordgrid"), btn("< Menu", "act_home")]]),
             )
             return
 
@@ -5012,7 +5013,12 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
                     update,
                     context,
                     format_auction_caption(auc),
-                    build_auction_markup(auc, show_back=True, is_manager=await has_perm(tid, "auction")),
+                    build_auction_markup(
+                        auc,
+                        show_back=True,
+                        is_manager=await has_perm(tid, "auction"),
+                        is_owner=rt().settings.is_owner(tid),
+                    ),
                 )
             else:
                 await safe_reply(update, context, f"⚠️ {esc(note)}", kb([[btn("‹ Back to Lot", f"auc_view_{lot_id}")]]))
@@ -5519,7 +5525,7 @@ async def _handle_auction_callback(update: Update, context: ContextTypes.DEFAULT
             update,
             context,
             f"☠ Auction Lot <code>#{lot_id}</code> permanently deleted by Bot Owner.",
-            kb([[btn("‹ Auctions", "act_auction"), btn("< MENU >", "act_home")]]),
+            kb([[btn("‹ Auctions", "act_auction"), btn("< Menu", "act_home")]]),
             "Deleted",
         )
 
@@ -5639,11 +5645,18 @@ async def _handle_guild_callback(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Central inline button router with complete callback parity."""
+    """Serialized per-user inline button router preventing rapid-tap race conditions."""
     query = update.callback_query
     user = update.effective_user
     if not query or not query.data or not user or is_anonymous_group_actor(user):
         return
+    tid = str(user.id)
+    async with rt().sessions.get_user_lock(tid):
+        await _dispatch_callback_query(update, context, query, user)
+
+
+async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE, query: Any, user: TgUser) -> None:
+    """Central inline button router with complete callback parity."""
     data = query.data
     u = await rt().db.get_user(user)
     tid = u["telegram_id"]
@@ -5651,8 +5664,28 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     # 1) Core Navigation & Profile
     if data == "act_home":
         text, markup = await build_home_view(u, context.bot.username)
-        await safe_edit(update, context, text, markup, "Home")
+        await safe_edit(update, context, text, markup, "Menu")
     elif data == "act_rank":
+        msg = query.message
+        if isinstance(msg, Message) and not msg.photo and update.effective_chat is not None:
+            try:
+                photos = await context.bot.get_user_profile_photos(user.id, limit=1)
+                if photos.total_count > 0 and photos.photos:
+                    file_id = photos.photos[0][-1].file_id
+                    text, markup = await build_rank_view(tid)
+                    await with_retry(
+                        lambda: context.bot.send_photo(
+                            chat_id=update.effective_chat.id,
+                            photo=file_id,
+                            caption=text,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=markup,
+                        )
+                    )
+                    await safe_answer(query, "Profile")
+                    return
+            except Exception:
+                pass
         text, markup = await build_rank_view(tid)
         await safe_edit(update, context, text, markup, "Profile")
     elif data == "act_wanted":
@@ -5681,7 +5714,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 f"Penalty paid · <code>-{format_bounty(meta['penalty'])}</code>\n"
                 f"New Bounty   · <code>{format_bounty(updated['balance'])}</code>\n"
                 "<i>Next faction switch unlocks in 24h.</i>",
-                kb([[btn("☠ Wanted Poster", "act_wanted"), btn("< MENU >", "act_home")]]),
+                kb([[btn("☠ Wanted Poster", "act_wanted"), btn("< Menu", "act_home")]]),
                 f"Switched to {fac['name']}!",
             )
         elif status == "cooldown":
@@ -5757,7 +5790,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 f"├─ Reward · <b>+{format_bounty(res['reward'])}</b> + <code>+{res['xp']} XP</code>\n"
                 f"└─ Boss HP· <code>{fmt(res['new_hp'])}/{fmt(res['max_hp'])}</code>{ko}"
             )
-            await safe_edit(update, context, text, kb([[btn("♛ Boss Rankings", "lb_p_5"), btn("‹ Boss", "boss_view")], back_row("act_home", "< MENU >")]), f"{fmt(res['dmg'])} DMG!")
+            await safe_edit(update, context, text, kb([[btn("♛ Boss Rankings", "lb_p_5"), btn("‹ Boss", "boss_view")], back_row("act_home", "< Menu")]), f"{fmt(res['dmg'])} DMG!")
     elif data.startswith("mp_"):
         _, mode, bet_s = data.split("_")
         bet = int(bet_s)
@@ -5808,7 +5841,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             f"├─ Payout · <b>{format_bounty(payout)}</b>\n"
             f"└─ Bounty · <code>{format_bounty(updated['balance'])}</code>"
         )
-        await safe_edit(update, context, text, kb([[btn("↻ Roll Again", "gm_dice"), btn("< MENU >", "act_home")]]), f"Rolled {rolled}!")
+        await safe_edit(update, context, text, kb([[btn("↻ Roll Again", "gm_dice"), btn("< Menu", "act_home")]]), f"Rolled {rolled}!")
     elif data.startswith("sl_"):
         await _run_slots_spin(update, context, tid, int(data[len("sl_") :]), edit=True)
     elif data.startswith("rl_"):
@@ -5829,7 +5862,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             f"Reward · <b>+{format_bounty(res['reward'])}</b> + <code>+{res['xp']} XP</code>\n"
             f"Bounty · <code>{format_bounty(res['balance'])}</code>"
         )
-        await safe_edit(update, context, text, kb([[btn("< BACK >", "act_games"), btn("< MENU >", "act_home")]]), "Decoded!" if right else "Wrong!")
+        await safe_edit(update, context, text, kb([[btn("< Back", "act_games"), btn("< Menu", "act_home")]]), "Decoded!" if right else "Wrong!")
     elif data.startswith("ttt_m_"):
         _, _, gid, cell_s = data.split("_")
         game = rt().sessions.active_ttt.get(gid)
@@ -5850,7 +5883,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if any(b[a] == b[c] == b[d] == game["turn"] for a, c, d in wins_lines):
             game["winner"] = game["p1Name"] if game["turn"] == 1 else game["p2Name"]
             rt().sessions.active_ttt.pop(gid, None)
-            await rt().db.grant_minigame_reward(tid, "ttt", 2_500, 25, "Won Tic-Tac-Toe duel")
+            await rt().db.grant_minigame_reward(tid, "ttt", 2_500, 25, "Won Tic-Tac-Toe Attack")
         elif all(v != 0 for v in b):
             game["draw"] = True
             rt().sessions.active_ttt.pop(gid, None)
@@ -5907,10 +5940,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await safe_answer(query, f"Card {cid}")
         await send_card_info_msg(update, context, cid)
 
-    # 4) PRISM STORE (4 Core Categories: Titles, Frames, Auras, Boosters w/ Confirm)
+    # 4) STORE (4 Core Categories: Titles, Frames, Auras, Boosters w/ Confirm)
     elif data in ("act_store", "st_home"):
         text, markup = build_store_home_view(u)
-        await safe_edit(update, context, text, markup, "Prism Store")
+        await safe_edit(update, context, text, markup, "Store")
     elif data.startswith("st_cat_"):
         cat_key = data[len("st_cat_") :]
         text, markup = build_store_cat_view(cat_key, u)
@@ -5926,12 +5959,19 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await safe_answer(query, "Item not found.", show_alert=True)
             return
         price_txt = f"{format_bounty(item['price'])} ({item['price_label']})" if item.get("price_label") else format_bounty(item["price"])
+        if cat_key == "boosters":
+            title_lbl = "Confirm Booster Purchase"
+            item_lbl = f"<b>{esc(item['name'])}</b> (+{item.get('xp_grant', 0)} XP)"
+            hint = "<i>Confirm to apply instant XP to your level?</i>"
+        else:
+            title_lbl = "Confirm Store Purchase"
+            item_lbl = f"{item['emoji']} <b>{esc(item['name'])}</b> ({esc(item['tier'])})"
+            hint = "<i>Confirm to purchase this item with your bounty?</i>"
         text = (
-            f"{header('⚡', 'Confirm Booster Purchase')}\n{TOP_BAR}\n"
-            f"├─ Item   · <b>{esc(item['name'])}</b> (+{item.get('xp_grant', 0)} XP)\n"
+            f"{header('◈', title_lbl)}\n{TOP_BAR}\n"
+            f"├─ Item   · {item_lbl}\n"
             f"├─ Cost   · <code>{price_txt}</code>\n"
-            f"└─ Bounty · <code>{format_bounty(u['balance'])}</code>\n{MID_BAR}\n"
-            "<i>Confirm to apply instant XP to your level?</i>"
+            f"└─ Bounty · <code>{format_bounty(u['balance'])}</code>\n{MID_BAR}\n{hint}"
         )
         await safe_edit(
             update,
@@ -6202,15 +6242,15 @@ async def post_init(app: Application) -> None:
         BotCommand("rank", "Profile card, faction & stats"),
         BotCommand("wanted", "One Piece Wanted Poster"),
         BotCommand("switch", "Switch faction (-10% · 24h cd)"),
-        BotCommand("store", "Prism Store (Titles/Frames/Auras/XP)"),
+        BotCommand("store", "Store (Titles, Frames, Auras, Boosters)"),
         BotCommand("inv", "Inventory & owned items"),
         BotCommand("equip", "Equip or unequip gear"),
-        BotCommand("guild", "Create or manage your crew/guild"),
+        BotCommand("guild", "Create or manage your guild"),
         BotCommand("games", "Games & World Boss hub"),
         BotCommand("mine", "Button-first Mines / Bid"),
         BotCommand("quiz", "Button-first anime quiz"),
         BotCommand("hunt", "Cooldown bounty hunt"),
-        BotCommand("lost", "Risk/reward lost expedition"),
+        BotCommand("lost", "Risk/reward Lost Island"),
         BotCommand("dice", "Dice wager (button stakes)"),
         BotCommand("slots", "Grand Line 3-reel slots"),
         BotCommand("roulette", "Crimson/Obsidian/Gold roulette"),
