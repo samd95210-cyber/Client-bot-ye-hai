@@ -432,6 +432,14 @@ def trim_name(text: str | None, max_len: int = 16) -> str:
     return s if len(s) <= max_len else s[: max_len - 1].rstrip() + "…"
 
 
+def format_lb_name(username: str | None, name: str | None, max_len: int = 16) -> str:
+    """Format leaderboard player label as @username when set, else trim_name(name, max_len)."""
+    uname = (username or "").strip().lstrip("@")
+    if uname:
+        return f"@{uname}"
+    return trim_name(name, max_len)
+
+
 def header(icon: str, title: str) -> str:
     return f"◈ {icon} <b>{esc(title.upper())}</b> ◈"
 
@@ -590,7 +598,8 @@ def get_transfer_fee(amount: int) -> tuple[int, str]:
 
 
 def calc_bid_multiplier(game: dict[str, Any]) -> float:
-    return round(1.0 + len(game["opened"]) * float(game["step_mult"]), 2)
+    step = game.get("step_mult") if game.get("step_mult") is not None else game.get("stepMult", 0.3)
+    return round(1.0 + len(game["opened"]) * float(step), 2)
 
 
 def calc_bid_payout(game: dict[str, Any]) -> int:
@@ -1198,7 +1207,7 @@ class SQLiteDatabase:
             vault = int(conn.execute("SELECT int_value FROM global_state WHERE key = 'vault'").fetchone()[0])
             total_users = int(conn.execute("SELECT COUNT(*) FROM users WHERE telegram_id != ?", (ANON_GROUP_ID,)).fetchone()[0])
             if page == 1:
-                rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, balance FROM users WHERE telegram_id != ? ORDER BY balance DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
+                rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, username, balance FROM users WHERE telegram_id != ? ORDER BY balance DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
                 caller = conn.execute("SELECT balance FROM users WHERE telegram_id = ?", (caller_id,)).fetchone() if caller_id else None
                 my_pos = (1 + int(conn.execute("SELECT COUNT(*) FROM users WHERE balance > ? AND telegram_id != ?", (caller[0], ANON_GROUP_ID)).fetchone()[0])) if caller else None
                 return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": int(caller[0]) if caller else 0, "vault": vault}
@@ -1235,7 +1244,7 @@ class SQLiteDatabase:
                             break
                 return {"rows": rows, "total_guilds": total_g, "my_pos": my_pos, "my_val": my_val, "vault": vault}
             if page == 3:
-                rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, xp FROM users WHERE telegram_id != ? ORDER BY xp DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
+                rows = [dict(r) for r in conn.execute("SELECT telegram_id, name, username, xp FROM users WHERE telegram_id != ? ORDER BY xp DESC LIMIT 10", (ANON_GROUP_ID,)).fetchall()]
                 caller = conn.execute("SELECT xp FROM users WHERE telegram_id = ?", (caller_id,)).fetchone() if caller_id else None
                 my_pos = (1 + int(conn.execute("SELECT COUNT(*) FROM users WHERE xp > ? AND telegram_id != ?", (caller[0], ANON_GROUP_ID)).fetchone()[0])) if caller else None
                 return {"rows": rows, "total_users": total_users, "my_pos": my_pos, "my_val": int(caller[0]) if caller else 0, "vault": vault}
@@ -1249,7 +1258,7 @@ class SQLiteDatabase:
                         dict(r)
                         for r in conn.execute(
                             """
-                            SELECT u.telegram_id, u.name, u.balance
+                            SELECT u.telegram_id, u.name, u.username, u.balance
                             FROM users u
                             WHERE u.telegram_id != ?
                               AND (u.equipped_title = ? OR EXISTS (
@@ -1268,7 +1277,7 @@ class SQLiteDatabase:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT telegram_id, name, faction, boss_damage_total FROM users "
+                    "SELECT telegram_id, name, username, faction, boss_damage_total FROM users "
                     "WHERE telegram_id != ? AND boss_damage_total > 0 "
                     "ORDER BY boss_damage_total DESC LIMIT 10",
                     (ANON_GROUP_ID,),
@@ -2650,8 +2659,29 @@ class SessionStore:
     def find_pending_transfer(self, tid: str) -> dict[str, Any] | None:
         return next((t for t in self.active_transfers.values() if t["senderId"] == tid and t["status"] == "pending"), None)
 
+    def find_active_mine(self, tid: str, max_age_sec: float = 900.0) -> dict[str, Any] | None:
+        """Clean up finished or stale/orphaned Mines boards for tid and return any active one."""
+        now = time.monotonic()
+        active: dict[str, Any] | None = None
+        for gid, g in list(self.active_mines.items()):
+            if g.get("uid") != tid:
+                continue
+            created = g.get("created_at")
+            is_stale = created is None or (now - float(created)) >= max_age_sec
+            if g.get("finished") or is_stale:
+                self.active_mines.pop(gid, None)
+            elif active is None:
+                active = g
+        return active
+
     def cleanup_stale(self) -> None:
         now = time.monotonic()
+        for k in [
+            k
+            for k, v in self.active_mines.items()
+            if v.get("finished") or v.get("created_at") is None or now - float(v["created_at"]) >= 900.0
+        ]:
+            self.active_mines.pop(k, None)
         for k in [k for k, v in self.active_guild_invites.items() if now - v["created_at"] >= CONFIG["GUILD_INVITE_EXPIRE_SEC"]]:
             self.active_guild_invites.pop(k, None)
         for k in [k for k, v in self.auction_wizards.items() if now - v["updated_at"] >= 1800]:
@@ -3626,7 +3656,7 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
     ])
     ts = get_timestamp_ist()
     if page == 1:
-        lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 16))}</b> · <code>{format_bounty(r['balance'])}</code>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
+        lines = [f"{rank_badge(i)} <b>{esc(format_lb_name(r.get('username'), r.get('name'), 16))}</b> · <code>{format_bounty(r['balance'])}</code>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
         text = f"{header('◈', 'Highest Bounty · 1/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{format_bounty(data['my_val'])}</code>)\nVault · <code>{format_bounty(data['vault'])}</code>\n<i>{ts}</i>"
     elif page == 2:
         lines = [
@@ -3635,7 +3665,7 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
         ] or ["<i>No guilds founded yet.</i>"]
         text = f"{header('⛨', 'Top Guilds · 2/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Guild · {'#' + str(data['my_pos']) + ' / ' + str(data['total_guilds']) if data['my_pos'] else 'None'}\n<i>{ts}</i>"
     elif page == 3:
-        lines = [f"{rank_badge(i)} <b>{esc(trim_name(r['name'], 14))}</b> · <b>Lv.{get_level_info(r['xp'])['level']}</b> <i>({fmt(r['xp'])} XP)</i>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
+        lines = [f"{rank_badge(i)} <b>{esc(format_lb_name(r.get('username'), r.get('name'), 16))}</b> · <b>Lv.{get_level_info(r['xp'])['level']}</b> <i>({fmt(r['xp'])} XP)</i>" for i, r in enumerate(data["rows"])] or ["<i>No players yet.</i>"]
         text = f"{header('⚡', 'Level Leaders · 3/5')}\n{TOP_BAR}\n" + "\n".join(lines) + f"\n{MID_BAR}\nYour Rank · #{data['my_pos'] or '—'} / {data['total_users']} (<code>{fmt(data['my_val'])} XP</code>)\n<i>{ts}</i>"
     elif page == 4:
         blocks: list[str] = []
@@ -3645,14 +3675,14 @@ async def build_leaderboard_view(page_num: int, caller_id: str | None) -> tuple[
             if not holders:
                 h_lines = ["  <i>No title holders yet.</i>"]
             else:
-                h_lines = [f"  {rank_badge(i)} <b>{esc(trim_name(h['name'], 15))}</b> · <code>{format_bounty(h['balance'])}</code>" for i, h in enumerate(holders)]
+                h_lines = [f"  {rank_badge(i)} <b>{esc(format_lb_name(h.get('username'), h.get('name'), 16))}</b> · <code>{format_bounty(h['balance'])}</code>" for i, h in enumerate(holders)]
             blocks.append(f"⬡ {t['emoji']} <b>{esc(t['name'])}</b>\n" + "\n".join(h_lines))
         text = f"{header('♛', 'Top 3 By Title · 4/5')}\n{TOP_BAR}\n" + f"\n{MID_BAR}\n".join(blocks) + f"\n{MID_BAR}\n<i>Vault · {format_bounty(data['vault'])}  ·  {ts}</i>"
     else:
         boss = data.get("boss")
         boss_hdr = f"Active Boss · {boss['icon']} <b>{esc(boss['name'])}</b> ({fmt(boss['current_hp'])} HP)\n{MID_BAR}\n" if boss else ""
         lines = [
-            f"{rank_badge(i)} {get_faction_info(r.get('faction'))['icon']} <b>{esc(trim_name(r['name'], 14))}</b> · <code>{fmt(r['boss_damage_total'])} DMG</code>"
+            f"{rank_badge(i)} {get_faction_info(r.get('faction'))['icon']} <b>{esc(format_lb_name(r.get('username'), r.get('name'), 16))}</b> · <code>{fmt(r['boss_damage_total'])} DMG</code>"
             for i, r in enumerate(data["rows"])
         ] or ["<i>No boss strikes logged yet. Use /boss!</i>"]
         text = f"{header('⚔', 'Boss Raid Rankings · 5/5')}\n{TOP_BAR}\n{boss_hdr}" + "\n".join(lines) + f"\n{MID_BAR}\nYour DMG · #{data['my_pos'] or '—'} (<code>{fmt(data['my_val'])} DMG</code>)\n<i>{ts}</i>"
@@ -4418,8 +4448,20 @@ async def cmd_bid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     u = await rt().db.get_user(update.effective_user)
     tid = u["telegram_id"]
-    if any(g["uid"] == tid for g in rt().sessions.active_mines.values()):
-        await safe_reply(update, context, "⚠️ Finish or cash out your current Mines board first!")
+    active_mine = rt().sessions.find_active_mine(tid)
+    if active_mine:
+        gid = active_mine["id"]
+        markup = kb([
+            [btn("▶️ Resume Board", f"bid_resume_{gid}"), btn("✕ Cancel / Forfeit", f"bid_forfeit_{gid}")],
+        ])
+        await safe_reply(
+            update,
+            context,
+            f"⚠️ You already have an unfinished <b>{esc(active_mine['modeLabel'])}</b> Mines board "
+            f"(Stake: <code>${fmt(active_mine['bet'])}</code>, Cleared: <code>{len(active_mine['opened'])}/{active_mine['safeTotal']}</code>).\n"
+            "Resume it or cancel/forfeit below to start a new game.",
+            markup,
+        )
         return
     if not context.args:
         text, markup = build_mine_picker_view(u)
@@ -4463,6 +4505,7 @@ async def cmd_bid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "opened": set(),
         "safeTotal": 9 - len(bombs),
         "finished": False,
+        "created_at": time.monotonic(),
     }
     rt().sessions.active_mines[gid] = game
     text, markup = build_mine_board(game, reveal=False)
@@ -6130,8 +6173,22 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
     elif data.startswith("mp_"):
         _, mode, bet_s = data.split("_")
         bet = int(bet_s)
-        if any(g["uid"] == tid for g in rt().sessions.active_mines.values()):
-            await safe_answer(query, "Finish your active Mines board first!", show_alert=True)
+        active_mine = rt().sessions.find_active_mine(tid)
+        if active_mine:
+            gid = active_mine["id"]
+            markup = kb([
+                [btn("▶️ Resume Board", f"bid_resume_{gid}"), btn("✕ Cancel / Forfeit", f"bid_forfeit_{gid}")],
+                [btn("‹ Back", "act_games"), btn("‹ Menu", "act_home")],
+            ])
+            await safe_edit(
+                update,
+                context,
+                f"⚠️ You already have an unfinished <b>{esc(active_mine['modeLabel'])}</b> Mines board "
+                f"(Stake: <code>${fmt(active_mine['bet'])}</code>, Cleared: <code>{len(active_mine['opened'])}/{active_mine['safeTotal']}</code>).\n"
+                "Resume it or cancel/forfeit below to start a new game.",
+                markup,
+                "Active Mines board",
+            )
             return
         ok, cur = await rt().db.try_start_bid(tid, bet)
         if not ok:
@@ -6140,7 +6197,7 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         cfg = CONFIG["BID_MODES"][mode]
         bombs = set(random.sample(range(9), cfg["bombs"]))
         gid = gen_short_id("m")
-        game = {"id": gid, "uid": tid, "name": u["name"], "bet": bet, "mode": mode, "modeLabel": cfg["label"], "stepMult": cfg["step_mult"], "bombs": bombs, "opened": set(), "safeTotal": 9 - len(bombs), "finished": False}
+        game = {"id": gid, "uid": tid, "name": u["name"], "bet": bet, "mode": mode, "modeLabel": cfg["label"], "stepMult": cfg["step_mult"], "bombs": bombs, "opened": set(), "safeTotal": 9 - len(bombs), "finished": False, "created_at": time.monotonic()}
         rt().sessions.active_mines[gid] = game
         text, markup = build_mine_board(game, reveal=False)
         await safe_edit(update, context, text, markup, f"Mines {cfg['label']}")
@@ -6431,6 +6488,34 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
             f"└─ Balance · <code>${fmt(updated['balance'])}</code>"
         )
         await safe_edit(update, context, text, kb([back_row("act_home")]), "Correct!" if is_right else "Wrong!")
+
+    elif data.startswith("bid_resume_"):
+        gid = data[len("bid_resume_") :]
+        game = rt().sessions.active_mines.get(gid)
+        if not game or game.get("finished"):
+            await safe_answer(query, "Mines board already closed or expired.", show_alert=True)
+            return
+        if game["uid"] != tid:
+            await safe_answer(query, "Start your own board with /bid!", show_alert=True)
+            return
+        text, markup = build_mine_board(game, reveal=False)
+        await safe_edit(update, context, text, markup, "Resumed board")
+
+    elif data.startswith("bid_forfeit_"):
+        gid = data[len("bid_forfeit_") :]
+        game = rt().sessions.active_mines.get(gid)
+        if not game or game.get("finished"):
+            await safe_answer(query, "Mines board already closed or expired.", show_alert=True)
+            return
+        if game["uid"] != tid:
+            await safe_answer(query, "Start your own board with /bid!", show_alert=True)
+            return
+        game["finished"] = True
+        rt().sessions.active_mines.pop(gid, None)
+        updated = await rt().db.settle_bid(tid, game["bet"], 0, False, 0.0, game["mode"])
+        text, _ = build_mine_board(game, reveal=True)
+        text += f"\n{MID_BAR}\n✕ <b>Forfeited.</b> Lost <code>${fmt(game['bet'])}</code> · Bal <code>${fmt(updated['balance'])}</code>"
+        await safe_edit(update, context, text, kb([[btn("💣 New Mines Game", "gm_mine"), btn("‹ Menu", "act_home")]]), "Board forfeited")
 
     elif data.startswith("bid_c_") or data.startswith("bid_out_"):
         parts = data.split("_")
